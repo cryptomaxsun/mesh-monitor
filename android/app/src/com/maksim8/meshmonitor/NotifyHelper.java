@@ -49,6 +49,9 @@ public final class NotifyHelper {
     static final String KEY_WIDGET_RAD = "w_rad";
     static final String KEY_WIDGET_BARO = "w_baro";
     static final String KEY_WIDGET_TEMP = "w_temp";
+    static final String KEY_WIDGET_PRESS = "w_press";
+    static final String KEY_WIDGET_IAQ = "w_iaq";
+    static final String KEY_WIDGET_METRIC = "w_metric";
     static final String KEY_WIDGET_TIME = "w_time";
     static final String KEY_WIDGET_ALPHA = "w_alpha";
 
@@ -76,6 +79,19 @@ public final class NotifyHelper {
     public static int getWidgetAlpha(Context c) {
         int a = prefs(c).getInt(KEY_WIDGET_ALPHA, 70);
         return (a == 90 || a == 70 || a == 50 || a == 30 || a == 0) ? a : 70;
+    }
+
+    public static String getWidgetMetric(Context c) {
+        String m = prefs(c).getString(KEY_WIDGET_METRIC, "press");
+        return ("temp".equals(m) || "iaq".equals(m)) ? m : "press";
+    }
+
+    public static String getWidgetMetricValue(Context c) {
+        SharedPreferences p = prefs(c);
+        String m = getWidgetMetric(c);
+        if ("temp".equals(m)) return p.getString(KEY_WIDGET_TEMP, "🌡️ —");
+        if ("iaq".equals(m)) return p.getString(KEY_WIDGET_IAQ, "🌿 IAQ —");
+        return p.getString(KEY_WIDGET_PRESS, "— hPa");
     }
 
     public static void createChannels(Context c) {
@@ -133,6 +149,8 @@ public final class NotifyHelper {
             double delta = j.optDouble("trend_delta", Double.NaN);
             double hours = j.optDouble("trend_hours", Double.NaN);
             double pressure = j.optDouble("pressure", Double.NaN);
+            double temp = j.optDouble("temperature", Double.NaN);
+            double iaq = j.optDouble("iaq", Double.NaN);
             double cpuTemp = j.optDouble("cpu_temp", Double.NaN);
             int lowBatPct = j.optInt("low_bat_pct", 0);
             boolean alarm = j.optBoolean("alarm", false);
@@ -143,7 +161,7 @@ public final class NotifyHelper {
 
             String radVal = Double.isNaN(usvh) ? "—" : String.format(Locale.US, "%.3f", usvh);
             String title = "☢️ " + radVal + " мкЗв/год · " + radStatus;
-            StringBuilder text = new StringBuilder("🧭 ").append(arrow).append(' ').append(trendText);
+            StringBuilder text = new StringBuilder(baroEmoji(arrow)).append(' ').append(arrow).append(' ').append(trendText);
             if (!Double.isNaN(delta) && !Double.isNaN(hours)) {
                 text.append(String.format(Locale.US, " (%+.1f hPa за %s год)", delta, trimNum(hours)));
             }
@@ -159,10 +177,12 @@ public final class NotifyHelper {
 
             // Дані для віджета
             e.putString(KEY_WIDGET_RAD, "☢️ " + radVal + " мкЗв/год");
-            String baroW = "🧭 " + arrow + " " + trendText
+            String baroW = arrow + " " + trendText
                     + (!Double.isNaN(delta) ? String.format(Locale.US, " (%+.1f)", delta) : "");
             e.putString(KEY_WIDGET_BARO, baroW);
-            e.putString(KEY_WIDGET_TEMP, Double.isNaN(pressure) ? "— hPa" : String.format(Locale.US, "%.1f hPa", pressure));
+            e.putString(KEY_WIDGET_PRESS, Double.isNaN(pressure) ? "— hPa" : String.format(Locale.US, "%.1f hPa", pressure));
+            e.putString(KEY_WIDGET_TEMP, Double.isNaN(temp) ? "🌡️ —" : String.format(Locale.US, "🌡️ %.1f °C", temp));
+            e.putString(KEY_WIDGET_IAQ, Double.isNaN(iaq) ? "🌿 IAQ —" : String.format(Locale.US, "🌿 IAQ %d", Math.round(iaq)));
             e.putString(KEY_WIDGET_TIME, time.isEmpty() ? "—" : time);
 
             checkAlert(c, p, e, alarm, KEY_WAS_ALARM, ALARM_RAD_ID,
@@ -205,6 +225,12 @@ public final class NotifyHelper {
         if (active && !was) showAlert(c, id, title, msg);
     }
 
+    private static String baroEmoji(String arrow) {
+        if ("↑".equals(arrow) || "↗".equals(arrow)) return "📈";
+        if ("↓".equals(arrow) || "↘".equals(arrow)) return "📉";
+        return "📊";
+    }
+
     private static String trimNum(double v) {
         if (v == Math.rint(v)) return String.valueOf((long) v);
         return String.format(Locale.US, "%.1f", v);
@@ -214,7 +240,8 @@ public final class NotifyHelper {
         createChannels(c);
         SharedPreferences p = prefs(c);
         String title = p.getString(KEY_LAST_TITLE, "☢️ Радіація: завантаження…");
-        String text = p.getString(KEY_LAST_TEXT, "🧭 Барометр: завантаження…");
+        String text = p.getString(KEY_LAST_TEXT, "📊 Барометр: завантаження…");
+        if (text.startsWith("🧭 ")) text = "📊 " + text.substring(3);
 
         Intent open = new Intent(c, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);

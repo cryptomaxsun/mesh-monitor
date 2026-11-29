@@ -57,12 +57,20 @@
         android:gravity="center_vertical"
         android:paddingTop="4dp">
 
+        <ImageView
+            android:id="@+id/widget_baro_icon"
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_marginRight="5dp"
+            android:src="@drawable/ic_barometer"
+            android:scaleType="fitCenter" />
+
         <TextView
             android:id="@+id/widget_baro"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="🧭 Барометр: —"
+            android:text="Барометр: —"
             android:textColor="#42D9FF"
             android:textSize="12sp"
             android:shadowColor="#CC000000"

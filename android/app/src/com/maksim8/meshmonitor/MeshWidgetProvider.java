@@ -51,8 +51,10 @@ public class MeshWidgetProvider extends AppWidgetProvider {
         rv.setInt(R.id.widget_root, "setBackgroundResource", bgRes);
 
         rv.setTextViewText(R.id.widget_rad, p.getString(NotifyHelper.KEY_WIDGET_RAD, "☢️ Очікування…"));
-        rv.setTextViewText(R.id.widget_baro, p.getString(NotifyHelper.KEY_WIDGET_BARO, "🧭 Барометр: —"));
-        rv.setTextViewText(R.id.widget_temp, p.getString(NotifyHelper.KEY_WIDGET_TEMP, "— hPa"));
+        String baroTxt = p.getString(NotifyHelper.KEY_WIDGET_BARO, "Барометр: —");
+        if (baroTxt.startsWith("🧭 ")) baroTxt = baroTxt.substring(3);
+        rv.setTextViewText(R.id.widget_baro, baroTxt);
+        rv.setTextViewText(R.id.widget_temp, NotifyHelper.getWidgetMetricValue(c));
         rv.setTextViewText(R.id.widget_time, p.getString(NotifyHelper.KEY_WIDGET_TIME, "—"));
 
         Intent open = new Intent(c, MainActivity.class);

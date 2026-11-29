@@ -26,19 +26,20 @@ ESP32 TTGO T-Display (СБМ-20) ──▶ MQTT (geiger/telemetry) ──┐
 
 - **Веб-дашборд (`server/app.py`)**
   - Адаптивні графіки (лінії, свічки OHLC, діапазони min–max, режим `✨ Авто`) з підтримкою зуму та дотику на мобільних пристроях (`chart.umd.min.js`, `hammer.min.js`, `chartjs-plugin-zoom.min.js` працюють локально без інтернету).
-  - Детальна адаптивна шкала радіації (`0.05 мкЗв/год`) для мобільних екранів і точні підказки при натисканні.
-  - Барометр із відстеженням тенденції тиску та штормовим попередженням (при різкому падінні тиску ≥ `3.5 hPa`).
-  - Моніторинг вузлів Meshtastic (заряд батареї, напруга, SNR/RSSI, телеметрія), радіоканалу, стану Reticulum (`rnstatus`) та Raspberry Pi (CPU, температура, RAM, диск).
-  - Експорт історії вимірювань у CSV (`/api/export.csv`).
-- **Android-додаток (`android/`)**
-  - Підтримка Android 5.0–16 (`minSdk 21`, `targetSdk 36`).
+  - Неонова шапка (hero-блок з логотипом Raspberry Pi та живим статусом), автоматичне вирівнювання сітки карток і кольорові пороги на графіках.
+  - Детальна адаптивна шкала радіації (`0.05 мкЗв/год`), аналітика за 24 год / 7 дн (`мЗв/рік`, `мкЗв/добу`, пік, запас до порогу) і прогноз залишку заряду батареї дозиметра.
+  - Барометр із відстеженням тенденції тиску, штормовим попередженням (≥ `3.5 hPa`) та **прогнозом погоди на 6–12 годин**; індекс комфорту, відчувана температура та абсолютна вологість.
+  - Моніторинг вузлів Meshtastic, стану **Reticulum** (версія `rnsd`, маршрути, клієнти, статистика **RNode LoRa**), **Yggdrasil** (версія, піри, трафік `tun0`), живлення (`get_throttled`), **Load & Swap** Raspberry Pi.
+  - Контроль «тиші» датчиків, журнал подій (`events.json`), захист **Tailscale Funnel** (rate-limit, автобан, кеш відповідей), опційні єдині Telegram-алерти (`TG_BOT_TOKEN`, `TG_CHAT_ID`) та експорт у CSV (`/api/export.csv`).
+- **Android-додаток (`android/`, v4.5)**
+  - Підтримка Android 5.0–16 (`minSdk 21`, `targetSdk 36`, edge-to-edge).
   - Автоматичне перемикання каналів зв'язку: локальна мережа Wi-Fi → Tailscale VPN → Tailscale Funnel.
   - Постійне беззвучне сповіщення у шторці з рівнем радіації, тенденцією барометра та кнопкою ручного оновлення (`5 / 10 / 15 хв`).
   - Критичні тривожні сповіщення: радіація ≥ `0.30 мкЗв/год`, штормове падіння тиску, низький заряд батареї, перегрів Raspberry Pi.
-  - **Віджет головного екрана (4×1)**: поточна радіація, тенденція барометра, атмосферний тиск (`hPa`), час оновлення та регулювання прозорості фону (`0%`, `30%`, `50%`, `70%`, `90%`).
+  - **Віджет головного екрана (4×1)**: іконка барометра (`ic_barometer.png`), поточна радіація, тенденція тиску, перемикання метрики (`hPa / °C / IAQ`) та прозорість фону (`0%`–`90%`).
 - **Прошивка дозиметра (`esp32/geiger_esp32_mqtt.ino`)**
-  - Підрахунок імпульсів із трубки СБМ-20 на ESP32 TTGO T-Display з виведенням на TFT-екран.
-  - Публікація телеметрії в локальний MQTT-брокер, Telegram-сповіщення та опційне відправлення в зовнішні сервіси (GMCMap, Radmon, Safecast, ThingSpeak, OpenRadiation).
+  - Підрахунок імпульсів із трубки СБМ-20 на ESP32 TTGO T-Display (сумісність з **ESP32 Arduino Core 3.x**), точний замер батареї через `analogReadMilliVolts()` + EMA і криву LiPo.
+  - Публікація телеметрії в локальний MQTT-брокер, Telegram-сповіщення та опційне відправлення в зовнішні сервіси (GMCMap, Radmon, ThingSpeak).
 
 ### 📂 Структура репозиторію
 
@@ -57,7 +58,6 @@ ESP32 TTGO T-Display (СБМ-20) ──▶ MQTT (geiger/telemetry) ──┐
 │   └── gen_stat_icon.py        # Генератор іконки сповіщень
 ├── esp32/
 │   └── geiger_esp32_mqtt.ino   # Прошивка ESP32 TTGO T-Display + СБМ-20
-└── GITHUB_UPLOAD_GUIDE.md      # Покрокова інструкція завантаження на GitHub
 ```
 
 ### 🚀 Швидкий старт
@@ -103,19 +103,20 @@ Meshtastic Nodes (LoRa/MQTT)  ──▶ MQTT (msh/#)             ──┘      
 
 - **Web Dashboard (`server/app.py`)**
   - Responsive charts (line, OHLC candlesticks, min–max bands, `✨ Auto` mode) with touch & zoom support using locally hosted `chart.umd.min.js`, `hammer.min.js`, and `chartjs-plugin-zoom.min.js` (works offline).
-  - Fine-grained adaptive radiation Y-axis (`0.05 µSv/h` step) for mobile screens and reliable touch tooltips.
-  - Barometer trend tracking with storm warning alerts (rapid pressure drop ≥ `3.5 hPa`).
-  - Meshtastic node monitoring (battery, voltage, SNR/RSSI, telemetry), radio stats, Reticulum (`rnstatus`) status, and Raspberry Pi metrics (CPU, temperature, RAM, disk).
-  - CSV history export (`/api/export.csv`).
-- **Android App (`android/`)**
-  - Compatible with Android 5.0–16 (`minSdk 21`, `targetSdk 36`).
+  - Neon hero header with Raspberry Pi SVG emblem and live status pill, automatic even card layout, and threshold zones on charts.
+  - Fine-grained adaptive radiation Y-axis (`0.05 µSv/h`), 24h / 7-day analytics (`mSv/year`, `µSv/day`, peak, alarm margin), and battery runtime ETA.
+  - Barometer trend tracking, storm warning alerts (≥ `3.5 hPa` drop), and **6–12h weather forecast**; comfort index, apparent temperature, and absolute humidity.
+  - Monitoring for Meshtastic nodes, **Reticulum** (`rnsd` version, routes, clients, **RNode LoRa** stats), **Yggdrasil** (`tun0` peers/traffic), Raspberry Pi power (`get_throttled`), and **Load & Swap**.
+  - Sensor silence detection, event log (`events.json`), **Tailscale Funnel** guard (rate-limit, auto-ban, response cache), optional unified Telegram alerts (`TG_BOT_TOKEN`, `TG_CHAT_ID`), and CSV export (`/api/export.csv`).
+- **Android App (`android/`, v4.5)**
+  - Compatible with Android 5.0–16 (`minSdk 21`, `targetSdk 36`, edge-to-edge).
   - Automatic connection failover: Local Wi-Fi (LAN) → Tailscale VPN → Tailscale Funnel.
   - Persistent silent status-bar notification with radiation level, barometer trend, manual refresh button, and `5 / 10 / 15 min` polling interval toggle.
   - High-priority alerts for radiation ≥ `0.30 µSv/h`, storm pressure drops, low node/dosimeter battery, and Raspberry Pi overheating.
-  - **Home-Screen Widget (4×1)**: displays current radiation, barometer trend, atmospheric pressure (`hPa`), last update time, and configurable background transparency (`0%`, `30%`, `50%`, `70%`, `90%`).
+  - **Home-Screen Widget (4×1)**: custom barometer icon (`ic_barometer.png`), radiation level, pressure trend, switchable metric (`hPa / °C / IAQ`), and configurable transparency (`0%`–`90%`).
 - **ESP32 Geiger Firmware (`esp32/geiger_esp32_mqtt.ino`)**
-  - Pulse counting from an SBM-20 Geiger-Müller tube on ESP32 TTGO T-Display with TFT readout.
-  - Publishes telemetry to a local MQTT broker, sends Telegram alerts, and optionally forwards readings to GMCMap, Radmon, Safecast, ThingSpeak, and OpenRadiation.
+  - Pulse counting from an SBM-20 Geiger-Müller tube on ESP32 TTGO T-Display (**ESP32 Arduino Core 3.x** compatible) with `analogReadMilliVolts()` + EMA LiPo battery curve.
+  - Publishes telemetry to a local MQTT broker, sends Telegram alerts, and optionally forwards readings to GMCMap, Radmon, and ThingSpeak.
 
 ### 📂 Repository Structure
 
@@ -134,7 +135,6 @@ Meshtastic Nodes (LoRa/MQTT)  ──▶ MQTT (msh/#)             ──┘      
 │   └── gen_stat_icon.py        # Notification icon generator
 ├── esp32/
 │   └── geiger_esp32_mqtt.ino   # ESP32 TTGO T-Display + SBM-20 firmware
-└── GITHUB_UPLOAD_GUIDE.md      # Step-by-step GitHub upload guide
 ```
 
 ### 🚀 Quick Start

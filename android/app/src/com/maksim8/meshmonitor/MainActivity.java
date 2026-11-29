@@ -51,6 +51,7 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 42;
 
     private WebView webView;
+    private TextView widgetMetricBtn;
     private TextView widgetAlphaBtn;
     private TextView intervalBtn;
     private TextView bellBtn;
@@ -111,7 +112,7 @@ public class MainActivity extends Activity {
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         btnRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        TextView switchBtn = makeButton("🌐 LAN / Хмара");
+        TextView switchBtn = makeButton("🌐 Мережа");
         switchBtn.setGravity(Gravity.CENTER);
         switchBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -120,11 +121,11 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f);
-        switchParams.rightMargin = dp(6);
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        switchParams.rightMargin = dp(5);
         btnRow.addView(switchBtn, switchParams);
 
-        TextView reloadBtn = makeButton("🔄 Оновити");
+        TextView reloadBtn = makeButton("🔄");
         reloadBtn.setGravity(Gravity.CENTER);
         reloadBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -136,8 +137,8 @@ public class MainActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams reloadParams = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
-        reloadParams.rightMargin = dp(6);
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        reloadParams.rightMargin = dp(5);
         btnRow.addView(reloadBtn, reloadParams);
 
         bellBtn = makeButton(NotifyHelper.isEnabled(this) ? "🔔" : "🔕");
@@ -197,7 +198,27 @@ public class MainActivity extends Activity {
                         Toast.LENGTH_SHORT).show();
             }
         });
-        btnRow.addView(widgetAlphaBtn);
+        LinearLayout.LayoutParams alphaParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alphaParams.rightMargin = dp(5);
+        btnRow.addView(widgetAlphaBtn, alphaParams);
+
+        widgetMetricBtn = makeButton(metricButtonLabel(NotifyHelper.getWidgetMetric(this)));
+        widgetMetricBtn.setGravity(Gravity.CENTER);
+        widgetMetricBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String cur = NotifyHelper.getWidgetMetric(MainActivity.this);
+                String next = "press".equals(cur) ? "temp" : ("temp".equals(cur) ? "iaq" : "press");
+                NotifyHelper.prefs(MainActivity.this).edit().putString(NotifyHelper.KEY_WIDGET_METRIC, next).apply();
+                widgetMetricBtn.setText(metricButtonLabel(next));
+                MeshWidgetProvider.updateAll(MainActivity.this);
+                String msg = "temp".equals(next) ? "Віджет: температура (°C)"
+                        : ("iaq".equals(next) ? "Віджет: якість повітря (IAQ)" : "Віджет: атмосферний тиск (hPa)");
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show();
+            }
+        });
+        btnRow.addView(widgetMetricBtn);
 
         topBar.addView(btnRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -412,6 +433,12 @@ public class MainActivity extends Activity {
         } finally {
             try { socket.close(); } catch (Exception ignored) {}
         }
+    }
+
+    private static String metricButtonLabel(String m) {
+        if ("temp".equals(m)) return "🌡️ °C";
+        if ("iaq".equals(m)) return "🌿 IAQ";
+        return "📊 hPa";
     }
 
     private int dp(int value) {

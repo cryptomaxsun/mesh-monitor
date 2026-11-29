@@ -3,13 +3,18 @@ import re
 import json
 import math
 import bisect
+import logging
 import subprocess
 import threading
 import time
+import urllib.parse
+import urllib.request
+from collections import deque
 from flask import Flask, jsonify, render_template_string, request, send_file, Response
 import paho.mqtt.client as mqtt
 
 app = Flask(__name__)
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 
 def round_text(text, digits=2):
@@ -94,6 +99,49 @@ def disk_info(path="/"):
     return (free, total) if total > 0 else None
 
 
+def read_load_swap():
+    """Load Average (1/5/15 хв) та використання Swap/zram."""
+    try:
+        with open("/proc/loadavg", "r") as f:
+            parts = f.read().split()
+        l1, l5, l15 = float(parts[0]), float(parts[1]), float(parts[2])
+        sw = {}
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("SwapTotal", "SwapFree"):
+                    sw[key] = int(rest.split()[0]) * 1024
+        sw_total = sw.get("SwapTotal", 0)
+        sw_free = sw.get("SwapFree", 0)
+        return {
+            "l1": l1, "l5": l5, "l15": l15,
+            "swap_used": max(0, sw_total - sw_free),
+            "swap_total": sw_total,
+        }
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_backup_cache = {"time": 0, "text": None}
+
+
+def last_backup_text():
+    """Час останнього бекапу Backblaze B2 з /var/log/rpi-backup.log (кеш 300 с)."""
+    now = time.time()
+    if now - _backup_cache["time"] < 300 and _backup_cache["time"] > 0:
+        return _backup_cache["text"]
+    text = None
+    log_path = "/var/log/rpi-backup.log"
+    try:
+        if os.path.isfile(log_path):
+            text = time.strftime("%d.%m %H:%M", time.localtime(os.path.getmtime(log_path)))
+    except OSError:
+        text = None
+    _backup_cache["time"] = now
+    _backup_cache["text"] = text
+    return text
+
+
 def read_wifi():
     """(інтерфейс, рівень сигналу dBm) з /proc/net/wireless або None."""
     try:
@@ -133,6 +181,9 @@ def uptime_text():
 _service_cache = {}
 _ygg_cache = {"time": 0, "info": None}
 _rns_cache = {"time": 0, "info": None}
+_rns_ver_cache = {"time": 0, "ver": None}
+_ygg_ver_cache = {"time": 0, "ver": None}
+_power_cache = {"time": 0, "info": None}
 
 
 def service_state(unit):
@@ -185,7 +236,7 @@ def yggdrasil_info():
 
 
 def rns_info():
-    """Кількість активних інтерфейсів та сумарний трафік Reticulum (кеш 15 с)."""
+    """Інтерфейси, маршрути, клієнти, RNode LoRa та трафік Reticulum (кеш 15 с)."""
     now = time.time()
     if _rns_cache["info"] is not None and now - _rns_cache["time"] < 15:
         return _rns_cache["info"]
@@ -198,23 +249,138 @@ def rns_info():
         ifaces = [
             i for i in data.get("interfaces", [])
             if not str(i.get("name", "")).startswith("Shared Instance")
+            and i.get("type") != "LocalClientInterface"
         ]
         up_ifaces = [i for i in ifaces if i.get("status")]
         ygg_up = [i for i in up_ifaces if "yggdrasil" in str(i.get("name", "")).lower()]
         rxb = sum(i.get("rxb", 0) for i in ifaces)
         txb = sum(i.get("txb", 0) for i in ifaces)
+        tcp_clients = sum(
+            int(i.get("clients") or 0) for i in ifaces
+            if i.get("type") == "TCPServerInterface"
+        )
+        rnodes = [i for i in ifaces if i.get("type") == "RNodeInterface"]
+        rn_pick = next((r for r in rnodes if r.get("status")), rnodes[0] if rnodes else None)
+        rnode = None
+        if rn_pick:
+            rnode = {
+                "name": rn_pick.get("short_name") or "RNode",
+                "up": bool(rn_pick.get("status")),
+                "freq": rn_pick.get("frequency"),
+                "air_s": rn_pick.get("airtime_short"),
+                "air_l": rn_pick.get("airtime_long"),
+                "ch_l": rn_pick.get("channel_load_long"),
+                "noise": rn_pick.get("noise_floor"),
+                "cpu_temp": rn_pick.get("cpu_temp"),
+                "bat": rn_pick.get("battery_percent"),
+                "bat_state": rn_pick.get("battery_state"),
+                "queue": rn_pick.get("announce_queue"),
+            }
         info = {
             "up": len(up_ifaces),
             "total": len(ifaces),
             "ygg_up": len(ygg_up),
             "rx": rxb,
-            "tx": txb
+            "tx": txb,
+            "tpcount": data.get("tpcount"),
+            "actpcount": data.get("actpcount"),
+            "alinks": data.get("alinks"),
+            "tcp_clients": tcp_clients,
+            "rnode": rnode,
         }
     except Exception:
         info = None
     _rns_cache["time"] = now
     _rns_cache["info"] = info
     return info
+
+
+def read_power_status():
+    """Статус живлення та тротлінгу Pi через vcgencmd get_throttled (кеш 60 с)."""
+    now = time.time()
+    if _power_cache["info"] is not None and now - _power_cache["time"] < 60:
+        return _power_cache["info"]
+    info = None
+    try:
+        res = subprocess.run(
+            ["vcgencmd", "get_throttled"],
+            capture_output=True, text=True, timeout=3
+        )
+        m = re.search(r"0x([0-9a-fA-F]+)", res.stdout or "")
+        if m:
+            flags = int(m.group(1), 16)
+            active_uv = bool(flags & 0x1)
+            active_th = bool(flags & 0x4)
+            past_uv = bool(flags & 0x10000)
+            past_th = bool(flags & 0x40000)
+            if active_uv:
+                text, color = "⚡ Просідання 5V ЗАРАЗ!", RED
+            elif active_th:
+                text, color = "🔥 Тротлінг CPU ЗАРАЗ!", RED
+            elif past_uv:
+                text, color = "⚠️ Було просідання 5V", YELLOW
+            elif past_th:
+                text, color = "⚠️ Був тротлінг CPU", YELLOW
+            elif flags == 0:
+                text, color = "Норма (5V стабільно)", GREEN
+            else:
+                text, color = f"Прапор 0x{flags:x}", YELLOW
+            info = {
+                "flags": flags,
+                "active_uv": active_uv,
+                "active_th": active_th,
+                "past_uv": past_uv,
+                "text": text,
+                "color": color,
+            }
+    except Exception:
+        info = None
+    _power_cache["time"] = now
+    _power_cache["info"] = info
+    return info
+
+
+def rns_version():
+    """Версія встановленого Reticulum rnsd (кеш 60 с)."""
+    now = time.time()
+    if _rns_ver_cache["ver"] is not None and now - _rns_ver_cache["time"] < 60:
+        return _rns_ver_cache["ver"]
+    ver = None
+    try:
+        res = subprocess.run(
+            ["/home/example/.local/bin/rnsd", "--version"],
+            capture_output=True, text=True, timeout=3
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        if out:
+            ver = out.split()[-1]
+    except Exception:
+        ver = None
+    _rns_ver_cache["time"] = now
+    _rns_ver_cache["ver"] = ver
+    return ver
+
+
+def ygg_version():
+    """Версія встановленого Yggdrasil (кеш 60 с)."""
+    now = time.time()
+    if _ygg_ver_cache["ver"] is not None and now - _ygg_ver_cache["time"] < 60:
+        return _ygg_ver_cache["ver"]
+    ver = None
+    try:
+        res = subprocess.run(
+            ["/usr/bin/yggdrasil", "-version"],
+            capture_output=True, text=True, timeout=3
+        )
+        for line in (res.stdout or res.stderr or "").splitlines():
+            if "version" in line.lower() and ":" in line:
+                ver = line.split(":", 1)[1].strip()
+                break
+    except Exception:
+        ver = None
+    _ygg_ver_cache["time"] = now
+    _ygg_ver_cache["ver"] = ver
+    return ver
 
 
 # ---------- погода: розрахунки ----------
@@ -256,12 +422,209 @@ def dew_comfort(dp):
     return "Дуже волого"
 
 
+def abs_humidity(temp_c, humidity):
+    """Абсолютна вологість повітря, г/м³."""
+    if temp_c is None or humidity is None or humidity <= 0:
+        return None
+    svp = 6.112 * math.exp((17.67 * temp_c) / (temp_c + 243.5))
+    return (svp * humidity * 2.1674) / (273.15 + temp_c)
+
+
+def apparent_temp(temp_c, humidity):
+    """Відчувана температура (формула Стедмана для приміщення/штилю), °C."""
+    if temp_c is None or humidity is None:
+        return None
+    e = (humidity / 100.0) * 6.105 * math.exp((17.27 * temp_c) / (237.7 + temp_c))
+    return temp_c + 0.33 * e - 4.00
+
+
+def apparent_comfort(at):
+    if at < 16:
+        return "Прохолодно"
+    if at < 24:
+        return "Комфортно"
+    if at < 27:
+        return "Тепло"
+    if at < 32:
+        return "Спекотно / задушливо"
+    return "Сильна спека"
+
+
+def comfort_index_card(dp_row, iaq):
+    """Зведений індекс комфорту мікроклімату (температура, вологість, IAQ)."""
+    if dp_row is None and iaq is None:
+        return card("🏠 Індекс комфорту", "Немає даних")
+    score = 100
+    notes = []
+    t = dp_row.get("temperature") if dp_row else None
+    h = dp_row.get("humidity") if dp_row else None
+    if isinstance(t, (int, float)):
+        if t < 18:
+            score -= 20
+            notes.append("прохолодно")
+        elif t < 19.5:
+            score -= 8
+            notes.append("свіжо")
+        elif t > 27:
+            score -= 25
+            notes.append("спекотно")
+        elif t > 24.5:
+            score -= 10
+            notes.append("тепло")
+    if isinstance(h, (int, float)):
+        if h < 30:
+            score -= 20
+            notes.append("дуже сухо")
+        elif h < 40:
+            score -= 10
+            notes.append("сухувато")
+        elif h > 70:
+            score -= 20
+            notes.append("висока вологість")
+        elif h > 60:
+            score -= 10
+            notes.append("вологість трохи підвищена")
+    if isinstance(iaq, (int, float)):
+        iaq_i = int(round(iaq))
+        if iaq > 200:
+            score -= 40
+            notes.insert(0, f"потрібно провітрити (IAQ {iaq_i})")
+        elif iaq > 150:
+            score -= 25
+            notes.insert(0, f"провітріть кімнату (IAQ {iaq_i})")
+        elif iaq > 100:
+            score -= 10
+            notes.append(f"повітря помірне (IAQ {iaq_i})")
+    score = max(0, min(100, score))
+    if isinstance(iaq, (int, float)) and iaq > 200:
+        val, col = "Погане повітря", RED
+    elif isinstance(iaq, (int, float)) and iaq > 150:
+        val, col = "Потрібно провітрити", YELLOW
+    elif score >= 85:
+        val, col = "Ідеально", GREEN
+    elif score >= 65:
+        val, col = "Комфортно", GREEN
+    elif score >= 45:
+        val, col = "Задовільно", YELLOW
+    else:
+        val, col = "Некомфортно", RED
+    sub = (
+        f"Оцінка: {score}/100\nПорада: " + " · ".join(notes)
+        if notes else f"Оцінка: {score}/100\nОптимальний мікроклімат у приміщенні"
+    )
+    return card("🏠 Індекс комфорту", val, sub=sub, pct=score, color=col, bar_color=col)
+
+
+def radiation_week_card(rows):
+    """Статистика радіації за 7 днів, добова доза та запас до порогу 0.30."""
+    since = time.time() - 604800
+    r7 = [r["usvh"] for r in rows if r.get("time", 0) >= since and isinstance(r.get("usvh"), (int, float))]
+    if not r7:
+        return card("📅 Статистика за 7 днів", "Збір даних…")
+    min7, max7, avg7 = min(r7), max(r7), sum(r7) / len(r7)
+    daily_usv = avg7 * 24.0
+    cur = radiation.get("usvh")
+    ref = cur if isinstance(cur, (int, float)) else avg7
+    margin_pct = max(0, int(round((1.0 - ref / 0.30) * 100)))
+    col = GREEN if avg7 <= 0.20 else YELLOW if avg7 < 0.30 else RED
+    return card(
+        "📅 Статистика за 7 днів",
+        f"~{daily_usv:.2f} мкЗв/добу",
+        sub=f"Мін {min7:.3f} · Сер {avg7:.3f} · Макс {max7:.3f} мкЗв/год\nЗапас до порогу 0.30: {margin_pct}%",
+        color=col
+    )
+
+
+def radiation_analytics(rows):
+    """Середнє за 24 год і 7 дн, пік за 24 год (з часом) та еквівалентна річна доза."""
+    now = time.time()
+    r24 = [r for r in rows if r.get("time", 0) >= now - 86400 and isinstance(r.get("usvh"), (int, float))]
+    r7d = [r for r in rows if r.get("time", 0) >= now - 604800 and isinstance(r.get("usvh"), (int, float))]
+    if not r24 and not r7d:
+        return None
+    avg24 = sum(r["usvh"] for r in r24) / len(r24) if r24 else None
+    avg7d = sum(r["usvh"] for r in r7d) / len(r7d) if r7d else None
+    peak_val, peak_time = None, None
+    if r24:
+        pk = max(r24, key=lambda r: r["usvh"])
+        peak_val = pk["usvh"]
+        peak_time = time.strftime("%H:%M", time.localtime(pk["time"]))
+    base = avg24 if avg24 is not None else avg7d
+    annual_msv = (base * 8760.0 / 1000.0) if base is not None else None
+    return {
+        "avg24": avg24, "avg7d": avg7d,
+        "peak_val": peak_val, "peak_time": peak_time,
+        "annual_msv": annual_msv,
+    }
+
+
+def battery_eta_text(rows):
+    """Оцінка залишку заряду батареї дозиметра за темпом розряду в історії."""
+    now = time.time()
+    pts = [
+        r for r in rows
+        if r.get("time", 0) >= now - 12 * 3600 and isinstance(r.get("bat"), (int, float))
+    ]
+    if len(pts) < 2:
+        return None
+    cur = pts[-1]
+    older = [r for r in pts[:-1] if cur["time"] - r["time"] >= 1800]
+    if not older:
+        return None
+    ref = older[0]
+    dt_h = (cur["time"] - ref["time"]) / 3600.0
+    if dt_h <= 0:
+        return None
+    diff = cur["bat"] - ref["bat"]
+    if diff >= 2:
+        return "⚡ Заряджається"
+    if diff <= -2 and cur["bat"] > 0:
+        rate = (-diff) / dt_h
+        if rate > 0.05:
+            eta_h = cur["bat"] / rate
+            if eta_h > 48:
+                return f"Орієнтовно залишилось ~{eta_h / 24:.1f} дн"
+            return f"Орієнтовно залишилось ~{eta_h:.0f} год"
+    return None
+
+
 def last_value(rows, key):
     for row in reversed(rows):
         value = row.get(key)
         if isinstance(value, (int, float)):
             return value
     return None
+
+
+def barometer_forecast(pressure, rate):
+    """Короткий прогноз погоди на 6–12 год за тиском (hPa) та швидкістю зміни за 3 год."""
+    if pressure >= 1022:
+        if rate >= 1.0:
+            return "☀️ Ясно, стійка суха погода"
+        if rate <= -3.5:
+            return "💨 Вітряно, можлива зміна погоди"
+        if rate <= -1.0:
+            return "🌤️ Переважно ясно, можлива хмарність"
+        return "☀️ Стійка ясна погода"
+    if pressure >= 1008:
+        if rate >= 3.5:
+            return "🌤️ Швидке прояснення, можливий вітер"
+        if rate >= 1.0:
+            return "🌤️ Покращення, переважно без опадів"
+        if rate <= -3.5:
+            return "⛈️ Різке погіршення: дощ, вітер або шторм"
+        if rate <= -1.0:
+            return "🌦️ Хмарно, ймовірні опади"
+        return "⛅ Мінлива хмарність, без різких змін"
+    if rate >= 3.5:
+        return "🌦️ Поступове покращення, але вітряно"
+    if rate >= 1.0:
+        return "⛅ Прояснення, тиск вирівнюється"
+    if rate <= -3.5:
+        return "⛈️ Штормова погода, сильні опади й вітер"
+    if rate <= -1.0:
+        return "🌧️ Дощ / негода посилюється"
+    return "🌧️ Похмуро, можливі опади"
 
 
 def pressure_trend(rows):
@@ -293,27 +656,28 @@ def pressure_trend(rows):
             arrow, text, hint, color = "↓", "Швидко падає", "Різке падіння, можливі опади чи шторм", RED
         else:
             arrow, text, hint, color = "↘", "Повільно падає", "Можливе погіршення погоди", YELLOW
+    forecast = barometer_forecast(last["pressure"], rate)
     return {
         "arrow": arrow, "text": text, "hint": hint, "color": color,
-        "delta": delta, "hours": round(hours, 1)
+        "delta": delta, "hours": round(hours, 1), "forecast": forecast
     }
 
 
 def barometer_card(rows):
-    title = "🧭 Барометр · тенденція"
+    title = "Барометр · тенденція"
     points = [r for r in rows if isinstance(r.get("pressure"), (int, float))]
     if not points:
-        return card(title, "Немає даних")
+        return card(title, "Немає даних", icon="barometer")
     trend = pressure_trend(rows)
     if trend is None:
         span = (points[-1]["time"] - points[0]["time"]) / 3600
         if span < 1:
-            return card(title, "Збір даних…", sub=f"Потрібна історія від 1 години, зараз {span:.1f} год")
-        return card(title, "Збір даних…", sub="Немає вимірювань за 1-4 години до останнього (була перерва в даних)")
+            return card(title, "Збір даних…", sub=f"Потрібна історія від 1 години, зараз {span:.1f} год", icon="barometer")
+        return card(title, "Збір даних…", sub="Немає вимірювань за 1-4 години до останнього (була перерва в даних)", icon="barometer")
     return card(
         title, f"{trend['arrow']} {trend['text']}",
-        sub=f"{trend['delta']:+.1f} hPa за {trend['hours']:g} год\n{trend['hint']}",
-        color=trend["color"]
+        sub=f"{trend['delta']:+.1f} hPa за {trend['hours']:g} год\nПрогноз (6–12 год): {trend['forecast']}",
+        color=trend["color"], icon="barometer"
     )
 
 
@@ -402,12 +766,15 @@ def quality_color(pct):
     return GREEN if pct >= 60 else YELLOW if pct >= 35 else RED
 
 
-def card(label, value, sub=None, pct=None, color=None, bar_color=None):
+def card(label, value, sub=None, pct=None, color=None, bar_color=None, icon=None):
     """Картка для сторінки. pct (0-100) малює смужку під значенням."""
     bar = None
     if pct is not None:
         bar = {"pct": round(clamp_pct(pct), 1), "color": bar_color or color or GREEN}
-    return {"label": label, "value": value, "sub": sub, "bar": bar, "color": color}
+    out = {"label": label, "value": value, "sub": sub, "bar": bar, "color": color}
+    if icon:
+        out["icon"] = icon
+    return out
 
 
 def rssi_quality(rssi):
@@ -460,9 +827,15 @@ WEATHER_HISTORY_FILE = "/home/example/mesh-monitor/weather_history.json"
 SYS_HISTORY_FILE = "/home/example/mesh-monitor/sys_history.json"
 RAD_FILE = "/home/example/mesh-monitor/radiation.json"
 RAD_HISTORY_FILE = "/home/example/mesh-monitor/radiation_history.json"
+EVENTS_FILE = "/home/example/mesh-monitor/events.json"
+EVENTS_MAX = 40
+RAD_OFFLINE_SEC = 35 * 60     # тиша дозиметра > 35 хв
+WEATHER_OFFLINE_SEC = 60 * 60 # тиша метеостанції > 60 хв
 SYS_SAMPLE_SECONDS = 60       # как часто писать точку для графиков CPU/сети
 SYS_SAVE_SECONDS = 1800       # как часто сохранять историю на microSD
 SYS_HISTORY_MAX = 10080       # 7 суток по минуте
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 telemetry = {
     "temperature": "Нет данных",
     "humidity": "Нет данных",
@@ -507,12 +880,25 @@ sys_history = []
 history = []
 weather_history = []
 rad_history = []
+events = []
+_events_lock = threading.Lock()
+_alert_state = {
+    "storm": False,
+    "cpu_hot": False,
+    "uv": False,
+    "rad_alarm": False,
+    "rad_offline": False,
+    "weather_offline": False,
+    "svc": {},
+    "last_ban_tg": 0.0,
+}
 
 for filename, target in [
     (HISTORY_FILE, history),
     (WEATHER_HISTORY_FILE, weather_history),
     (SYS_HISTORY_FILE, sys_history),
-    (RAD_HISTORY_FILE, rad_history)
+    (RAD_HISTORY_FILE, rad_history),
+    (EVENTS_FILE, events),
 ]:
     try:
         with open(filename, "r") as f:
@@ -521,6 +907,137 @@ for filename, target in [
             target.extend(saved)
     except (OSError, ValueError):
         pass
+
+if weather_history:
+    last_seen = weather_history[-1].get("time", 0) or 0
+if rad_history and not radiation.get("ts"):
+    radiation["ts"] = rad_history[-1].get("time", 0) or 0
+
+
+def send_telegram(text):
+    """Асинхронне надсилання сповіщення в Telegram (не блокує Flask/MQTT)."""
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    def _send():
+        try:
+            url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+            data = urllib.parse.urlencode({
+                "chat_id": TG_CHAT_ID,
+                "text": text,
+                "disable_web_page_preview": "true",
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+        except Exception as e:
+            print(f"Telegram send error: {e}", flush=True)
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def log_event(text, level="info", tg=False, tg_text=None):
+    """Запис події в журнал (до 40 подій у events.json) та опціонально в Telegram."""
+    entry = {
+        "ts": int(time.time()),
+        "time": time.strftime("%d.%m %H:%M"),
+        "level": level,
+        "text": text,
+    }
+    with _events_lock:
+        events.append(entry)
+        events[:] = events[-EVENTS_MAX:]
+        snapshot = list(events)
+    save_json(EVENTS_FILE, snapshot)
+    if tg:
+        send_telegram(tg_text or f"📡 Mesh Monitor\n{text}")
+
+
+def sensor_silence_info():
+    """Повертає (rad_age_min, rad_offline, weather_age_min, weather_offline)."""
+    now = time.time()
+    rad_ts = radiation.get("ts") or (rad_history[-1].get("time", 0) if rad_history else 0)
+    w_ts = last_seen or (weather_history[-1].get("time", 0) if weather_history else 0)
+    rad_age = int((now - rad_ts) // 60) if rad_ts > 0 else None
+    w_age = int((now - w_ts) // 60) if w_ts > 0 else None
+    rad_off = bool(rad_ts > 0 and (now - rad_ts) >= RAD_OFFLINE_SEC)
+    w_off = bool(w_ts > 0 and (now - w_ts) >= WEATHER_OFFLINE_SEC)
+    return rad_age, rad_off, w_age, w_off
+
+
+def check_alerts_and_events():
+    """Періодична перевірка критичних подій (1 раз на хв у потоці sampler)."""
+    # 1. Шторм за барометром (гістерезис -3.5 / -2.0 hPa)
+    trend = pressure_trend(list(weather_history))
+    if trend and trend.get("delta") is not None:
+        d = trend["delta"]
+        if d <= -3.5 and not _alert_state["storm"]:
+            _alert_state["storm"] = True
+            log_event(
+                f"⛈️ Штормове падіння тиску ({d:+.1f} hPa за {trend['hours']:g} год)",
+                level="err", tg=True,
+                tg_text=f"⛈️ Mesh Monitor: Штормове попередження!\nТиск різко падає: {d:+.1f} hPa за {trend['hours']:g} год\n{trend.get('forecast', '')}"
+            )
+        elif d > -2.0 and _alert_state["storm"]:
+            _alert_state["storm"] = False
+            log_event("✅ Тиск стабілізувався після штормового падіння", level="ok")
+
+    # 2. Перегрів CPU Pi (гістерезис 75 / 68 °C)
+    cpu_t = sys_state.get("cpu_temp")
+    if isinstance(cpu_t, (int, float)):
+        if cpu_t >= 75.0 and not _alert_state["cpu_hot"]:
+            _alert_state["cpu_hot"] = True
+            log_event(f"🔥 Перегрів CPU Raspberry Pi: {cpu_t:.1f} °C", level="err", tg=True)
+        elif cpu_t < 68.0 and _alert_state["cpu_hot"]:
+            _alert_state["cpu_hot"] = False
+            log_event(f"✅ Температура CPU повернулась до норми: {cpu_t:.1f} °C", level="ok")
+
+    # 3. Просідання живлення Pi
+    pwr = read_power_status()
+    if pwr:
+        if pwr["active_uv"] and not _alert_state["uv"]:
+            _alert_state["uv"] = True
+            log_event("⚡ Просідання живлення 5V на Raspberry Pi!", level="err", tg=True)
+        elif not pwr["active_uv"] and _alert_state["uv"]:
+            _alert_state["uv"] = False
+            log_event("✅ Живлення 5V на Raspberry Pi стабілізувалось", level="ok")
+
+    # 4. Радіація в журнал подій (у Telegram шле сам ESP32, щоб не дублювати)
+    usvh = radiation.get("usvh")
+    if isinstance(usvh, (int, float)):
+        if usvh >= 0.30 and not _alert_state["rad_alarm"]:
+            _alert_state["rad_alarm"] = True
+            log_event(f"🚨 Радіаційна тривога: {usvh:.3f} мкЗв/год", level="err", tg=False)
+        elif usvh < 0.25 and _alert_state["rad_alarm"]:
+            _alert_state["rad_alarm"] = False
+            log_event(f"✅ Радіаційний фон у нормі: {usvh:.3f} мкЗв/год", level="ok", tg=False)
+
+    # 5. Контроль тиші датчиків
+    rad_age, rad_off, w_age, w_off = sensor_silence_info()
+    if rad_off and not _alert_state["rad_offline"]:
+        _alert_state["rad_offline"] = True
+        log_event(f"⚠️ Дозиметр ESP32 не відповідає вже {rad_age} хв", level="warn", tg=True)
+    elif not rad_off and _alert_state["rad_offline"] and rad_age is not None:
+        _alert_state["rad_offline"] = False
+        log_event("✅ Зв'язок із дозиметром ESP32 відновлено", level="ok", tg=True)
+
+    if w_off and not _alert_state["weather_offline"]:
+        _alert_state["weather_offline"] = True
+        log_event(f"⚠️ Метеостанція Heltec V4 не відповідає вже {w_age} хв", level="warn", tg=True)
+    elif not w_off and _alert_state["weather_offline"] and w_age is not None:
+        _alert_state["weather_offline"] = False
+        log_event("✅ Зв'язок із метеостанцією Heltec V4 відновлено", level="ok", tg=True)
+
+    # 6. Системні сервіси (mosquitto, rnsd, yggdrasil)
+    for unit, title in (("mosquitto", "Mosquitto MQTT"), ("rnsd", "Reticulum rnsd"), ("yggdrasil", "Yggdrasil")):
+        st = service_state(unit)
+        prev = _alert_state["svc"].get(unit)
+        if prev is None:
+            _alert_state["svc"][unit] = st
+        elif st != prev:
+            _alert_state["svc"][unit] = st
+            if st != "active":
+                log_event(f"🔴 Сервіс {title} зупинився ({st})", level="err", tg=True)
+            else:
+                log_event(f"✅ Сервіс {title} знову активний", level="ok", tg=True)
 
 # Последний принятый по радио пакет (RSSI/SNR) храним отдельно и сохраняем на диск,
 # чтобы после перезапуска значения не пропадали.
@@ -585,9 +1102,105 @@ body {
 h1 {
     color: #5bffad;
     font-size: 30px;
+    margin: 0;
     text-shadow: 0 0 14px rgba(91,255,173,.35);
-    border-bottom: 1px solid #245441;
-    padding-bottom: 16px;
+}
+
+.hero {
+    background: linear-gradient(145deg, rgba(20, 33, 42, .95), rgba(10, 18, 25, .98));
+    border: 1px solid #245441;
+    border-radius: 16px;
+    padding: 20px 22px;
+    margin-bottom: 18px;
+    box-shadow: 0 0 24px rgba(0, 255, 150, .08);
+}
+
+.hero-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+}
+
+.hero-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: bold;
+    letter-spacing: .5px;
+    color: #42d9ff;
+    background: rgba(66, 217, 255, .10);
+    border: 1px solid rgba(66, 217, 255, .38);
+}
+
+.hero-desc {
+    color: #a8cfc0;
+    font-size: 14px;
+    line-height: 1.5;
+    margin: 10px 0 14px;
+}
+
+.hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    color: #d8fbea;
+    background: #0b131b;
+    border: 1px solid #20523f;
+}
+
+.pill-live {
+    border-color: rgba(91, 255, 173, .45);
+    color: #5bffad;
+    margin-left: auto;
+}
+
+.pill-live .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #5bffad;
+    box-shadow: 0 0 8px #5bffad;
+    animation: pulse 2s ease-in-out infinite;
+}
+
+.pill-live.err {
+    border-color: rgba(255, 92, 92, .55);
+    color: #ff5c5c;
+}
+
+.pill-live.err .dot {
+    background: #ff5c5c;
+    box-shadow: 0 0 8px #ff5c5c;
+    animation: none;
+}
+
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .35; }
+}
+
+@media (max-width: 699px) {
+    .hero {
+        padding: 16px;
+    }
+
+    .pill-live {
+        margin-left: 0;
+    }
 }
 
 h2 {
@@ -636,7 +1249,7 @@ p {
     gap: 16px;
 }
 
-.grid > .card {
+.grid .card {
     margin: 0;
     min-width: 0;
 }
@@ -667,7 +1280,7 @@ p {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
 
-    .grid > .wide {
+    .grid .wide {
         grid-column: 1 / -1;
     }
 }
@@ -808,12 +1421,61 @@ select {
         display: none;
     }
 }
+
+.ev-list {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 280px;
+    overflow-y: auto;
+}
+
+.ev-row {
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+    font-size: 13px;
+    line-height: 1.35;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(7, 11, 16, 0.65);
+    border-left: 3px solid #20523f;
+}
+
+.ev-row.ev-ok { border-left-color: #5bffad; }
+.ev-row.ev-warn { border-left-color: #f1c40f; }
+.ev-row.ev-err { border-left-color: #ff5c5c; }
+.ev-row.ev-info { border-left-color: #42d9ff; }
+
+.ev-time {
+    color: #83a99a;
+    font-family: monospace;
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.ev-msg {
+    color: #d8fbea;
+    word-break: break-word;
+}
 </style>
 </head>
 <body>
-<h1>📡 Mesh Monitor</h1>
-<h2 class="subtitle"><span class="sub-item">🌦️ Heltec V4 Weather Station</span><span class="sub-sep">·</span><span class="sub-item">☢️ Дозиметр СБМ-20</span></h2>
-<p>Raspberry Pi 3A+ · живе оновлення кожні 15 с · <span id="status">завантаження…</span></p>
+<header class="hero">
+    <div class="hero-top">
+        <h1>📡 Mesh Monitor</h1>
+        <span class="hero-tag">Автономна моніторингова станція</span>
+    </div>
+    <p class="hero-desc">Автономна система моніторингу радіаційного фону (СБМ-20), мікроклімату (Heltec V4), вузлів Meshtastic, мереж Reticulum та Yggdrasil і стану Raspberry Pi.</p>
+    <div class="hero-badges">
+        <span class="pill"><svg viewBox="0 0 24 24" width="15" height="15" style="vertical-align:-2px;flex-shrink:0" aria-hidden="true"><path d="M12 6.8C10.5 3.6 7.4 2.6 5.5 4.2c1.2 2.2 3.6 3.2 6.5 2.6z" fill="#5bffad"/><path d="M12 6.8C13.5 3.6 16.6 2.6 18.5 4.2c-1.2 2.2-3.6 3.2-6.5 2.6z" fill="#5bffad"/><circle cx="9.2" cy="10.2" r="2.7" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="14.8" cy="10.2" r="2.7" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="7.4" cy="14.3" r="2.6" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="12" cy="13.8" r="2.8" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="16.6" cy="14.3" r="2.6" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="9.6" cy="18.2" r="2.5" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="14.4" cy="18.2" r="2.5" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="12" cy="20.4" r="2.1" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/></svg>Raspberry Pi 3A+</span>
+        <span class="pill">🌦️ Heltec V4</span>
+        <span class="pill">☢️ ESP32 + СБМ-20</span>
+        <span class="pill">🔐 RNS &amp; Yggdrasil</span>
+        <span class="pill pill-live" id="statusPill"><span class="dot"></span><span id="status">завантаження…</span></span>
+    </div>
+</header>
 
 <div class="grid">
     <div id="cards"></div>
@@ -856,8 +1518,9 @@ select {
     </div>
 
     <div class="card">
-        <div class="label">🌡️ Атмосферний тиск hPa</div>
+        <div class="label"><svg viewBox="0 0 24 24" width="15" height="15" style="vertical-align:-3px;margin-right:4px" aria-hidden="true"><circle cx="12" cy="12" r="9.8" fill="#0a161e" stroke="#42d9ff" stroke-width="1.8"/><path d="M5.7 15.8A7.3 7.3 0 1 1 18.3 15.8" fill="none" stroke="#42d9ff" stroke-opacity=".55" stroke-width="1.2" stroke-linecap="round"/><line x1="12" y1="4.7" x2="12" y2="6.9" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><line x1="6.4" y1="15.3" x2="8.1" y2="14.3" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><line x1="17.6" y1="15.3" x2="15.9" y2="14.3" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><rect x="9" y="16.9" width="6" height="1.5" rx=".75" fill="#42d9ff" fill-opacity=".75"/><line x1="10.7" y1="13.2" x2="16.5" y2="7.8" stroke="#5bffad" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="12" r="1.9" fill="#5bffad" stroke="#0a161e" stroke-width=".8"/></svg>Атмосферний тиск hPa</div>
         <canvas id="pressureChart"></canvas>
+        <div id="pressForecast" class="sub" style="margin-top:8px;"></div>
     </div>
 
     <div class="card">
@@ -883,6 +1546,13 @@ select {
     <div class="card">
         <div class="label">🌐 Мережа Pi, КБ/с</div>
         <canvas id="netChart"></canvas>
+    </div>
+
+    <div class="section">📋 Журнал подій</div>
+
+    <div class="card wide">
+        <div class="label">🕒 Останні системні та сенсорні події</div>
+        <div id="eventLog" class="ev-list"></div>
     </div>
 
     <div class="section">📱 Мобільний додаток Android</div>
@@ -1147,17 +1817,39 @@ function seriesValues(series, scale, digits) {
     return series.map(v => v == null ? null : Number((v * (scale || 1)).toFixed(d)));
 }
 
+const BARO_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" style="vertical-align:-3px;margin-right:4px" aria-hidden="true"><circle cx="12" cy="12" r="9.8" fill="#0a161e" stroke="#42d9ff" stroke-width="1.8"/><path d="M5.7 15.8A7.3 7.3 0 1 1 18.3 15.8" fill="none" stroke="#42d9ff" stroke-opacity=".55" stroke-width="1.2" stroke-linecap="round"/><line x1="12" y1="4.7" x2="12" y2="6.9" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><line x1="6.4" y1="15.3" x2="8.1" y2="14.3" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><line x1="17.6" y1="15.3" x2="15.9" y2="14.3" stroke="#42d9ff" stroke-width="1.4" stroke-linecap="round"/><rect x="9" y="16.9" width="6" height="1.5" rx=".75" fill="#42d9ff" fill-opacity=".75"/><line x1="10.7" y1="13.2" x2="16.5" y2="7.8" stroke="#5bffad" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="12" r="1.9" fill="#5bffad" stroke="#0a161e" stroke-width=".8"/></svg>';
+
 function renderCards() {
-    document.getElementById('cards').innerHTML = data.cards.map(c => {
-        if (c.section) return '<div class="section">' + esc(c.section) + '</div>';
-        const color = c.color ? ' style="color:' + esc(c.color) + '"' : '';
-        const sub = c.sub ? '<div class="sub">' + esc(c.sub) + '</div>' : '';
-        const bar = c.bar
-            ? '<div class="bar"><span style="width:' + Number(c.bar.pct) +
-              '%;background:' + esc(c.bar.color) + '"></span></div>'
-            : '';
-        return '<div class="card"><div class="label">' + esc(c.label) + '</div>' +
-               '<div class="value"' + color + '>' + esc(c.value) + '</div>' + sub + bar + '</div>';
+    const groups = [];
+    let cur = null;
+    data.cards.forEach(c => {
+        if (c.section) {
+            cur = { section: c.section, items: [] };
+            groups.push(cur);
+        } else {
+            if (!cur) {
+                cur = { section: null, items: [] };
+                groups.push(cur);
+            }
+            cur.items.push(c);
+        }
+    });
+    document.getElementById('cards').innerHTML = groups.map(g => {
+        const hdr = g.section ? '<div class="section">' + esc(g.section) + '</div>' : '';
+        const n = g.items.length;
+        const body = g.items.map((c, idx) => {
+            const cls = (n % 2 === 1 && idx === n - 1) ? 'card wide' : 'card';
+            const color = c.color ? ' style="color:' + esc(c.color) + '"' : '';
+            const sub = c.sub ? '<div class="sub">' + esc(c.sub) + '</div>' : '';
+            const bar = c.bar
+                ? '<div class="bar"><span style="width:' + Number(c.bar.pct) +
+                  '%;background:' + esc(c.bar.color) + '"></span></div>'
+                : '';
+            const ico = c.icon === 'barometer' ? BARO_SVG : '';
+            return '<div class="' + cls + '"><div class="label">' + ico + esc(c.label) + '</div>' +
+                   '<div class="value"' + color + '>' + esc(c.value) + '</div>' + sub + bar + '</div>';
+        }).join('');
+        return hdr + body;
     }).join('');
 }
 
@@ -1383,10 +2075,36 @@ window.addEventListener('resize', () => {
     }, 150);
 });
 
+function updateForecast() {
+    const el = document.getElementById('pressForecast');
+    if (!el) return;
+    el.textContent = data.forecast
+        ? ('Прогноз (6–12 год): ' + data.forecast)
+        : 'Збір даних для прогнозу (потрібна історія від 1 год)…';
+}
+
+function renderEvents() {
+    const el = document.getElementById('eventLog');
+    if (!el) return;
+    const list = data.events || [];
+    if (!list.length) {
+        el.innerHTML = '<div class="sub">Подій поки що немає — система працює штатно.</div>';
+        return;
+    }
+    el.innerHTML = list.map(ev => {
+        const lvl = ['ok', 'warn', 'err', 'info'].includes(ev.level) ? ev.level : 'info';
+        return '<div class="ev-row ev-' + lvl + '">' +
+               '<span class="ev-time">' + esc(ev.time) + '</span>' +
+               '<span class="ev-msg">' + esc(ev.text) + '</span></div>';
+    }).join('');
+}
+
 function setStatus(text, isError) {
     const el = document.getElementById('status');
-    el.textContent = text;
+    const pill = document.getElementById('statusPill');
+    el.textContent = isError ? text : (text + ' · 15 с');
     el.className = isError ? 'err' : '';
+    if (pill) pill.className = isError ? 'pill pill-live err' : 'pill pill-live';
 }
 
 async function refresh() {
@@ -1399,6 +2117,8 @@ async function refresh() {
         data = fresh;
         renderCards();
         updateCharts();
+        updateForecast();
+        renderEvents();
         setStatus('оновлено ' + data.server_time, false);
     } catch (e) {
         if (requestId === lastRequest) setStatus("немає зв'язку з Pi", true);
@@ -1447,6 +2167,8 @@ try {
 
 renderCards();
 updateCharts();
+updateForecast();
+renderEvents();
 updateCsvLinks();
 setStatus('оновлено ' + data.server_time, false);
 if (period !== 86400) refresh();
@@ -1580,6 +2302,10 @@ def sampler(interval=5):
             if now - last_save >= SYS_SAVE_SECONDS:
                 last_save = now
                 save_json(SYS_HISTORY_FILE, sys_history)
+            try:
+                check_alerts_and_events()
+            except Exception as e:
+                print(f"Alert check error: {e}", flush=True)
 
         time.sleep(interval)
 
@@ -1590,17 +2316,57 @@ def pi_cards():
     cards.append(card("Mosquitto MQTT", mqtt_state, color=GREEN if mqtt_state == "active" else RED))
 
     rns_state = service_state("rnsd")
+    rns_ver = rns_version()
+    rns_val = f"{rns_state} · v{rns_ver}" if rns_ver else rns_state
     rns = rns_info() if rns_state == "active" else None
     if rns:
-        rns_sub = (
-            f"Інтерфейсів Up: {rns['up']}/{rns['total']} (Yggdrasil: {rns['ygg_up']})\n"
-            f"Трафік RNS: ↓ {fmt_size(rns['rx'])} · ↑ {fmt_size(rns['tx'])}"
-        )
+        lines = [
+            f"Інтерфейсів Up: {rns['up']}/{rns['total']} (Yggdrasil: {rns['ygg_up']}) · Клієнтів: {rns.get('tcp_clients', 0)}"
+        ]
+        if rns.get("tpcount") is not None:
+            act_p = rns.get("actpcount")
+            links_n = rns.get("alinks")
+            p_str = f"Маршрутів: {rns['tpcount']}" + (f" (активних: {act_p})" if act_p is not None else "")
+            if links_n is not None:
+                p_str += f" · Лінків: {links_n}"
+            lines.append(p_str)
+        lines.append(f"Трафік RNS: ↓ {fmt_size(rns['rx'])} · ↑ {fmt_size(rns['tx'])}")
+        rns_sub = "\n".join(lines)
     else:
         rns_sub = None
-    cards.append(card("Reticulum rnsd", rns_state, sub=rns_sub, color=GREEN if rns_state == "active" else RED))
+    cards.append(card("Reticulum rnsd", rns_val, sub=rns_sub, color=GREEN if rns_state == "active" else RED))
+
+    if rns and rns.get("rnode"):
+        rn = rns["rnode"]
+        freq_str = f" · {rn['freq'] / 1e6:.3f} МГц" if isinstance(rn.get("freq"), (int, float)) else ""
+        rn_val = f"{'Up' if rn['up'] else 'Down'}{freq_str}"
+        rn_lines = []
+        if isinstance(rn.get("air_s"), (int, float)) or isinstance(rn.get("ch_l"), (int, float)):
+            air_s = f"{rn['air_s']:.1f}%" if isinstance(rn.get("air_s"), (int, float)) else "—"
+            air_l = f"{rn['air_l']:.1f}%" if isinstance(rn.get("air_l"), (int, float)) else "—"
+            ch_l = f"{rn['ch_l']:.1f}%" if isinstance(rn.get("ch_l"), (int, float)) else "—"
+            rn_lines.append(f"Ефір: {air_s} (15с) / {air_l} (1год) · Канал: {ch_l}")
+        hw = []
+        if isinstance(rn.get("noise"), (int, float)):
+            hw.append(f"Шум: {rn['noise']:.0f} dBm")
+        if isinstance(rn.get("cpu_temp"), (int, float)):
+            hw.append(f"CPU: {rn['cpu_temp']:.0f} °C")
+        if isinstance(rn.get("bat"), (int, float)) and rn["bat"] > 0:
+            hw.append(f"Бат.: {rn['bat']:.0f}%")
+        if isinstance(rn.get("queue"), int) and rn["queue"] > 0:
+            hw.append(f"Черга: {rn['queue']}")
+        if hw:
+            rn_lines.append(" · ".join(hw))
+        cards.append(card(
+            f"📡 RNode LoRa ({rn['name']})",
+            rn_val,
+            sub="\n".join(rn_lines) or None,
+            color=GREEN if rn["up"] else RED
+        ))
 
     ygg_state = service_state("yggdrasil")
+    ygg_ver = ygg_version()
+    ygg_ver_tag = f" · v{ygg_ver}" if ygg_ver else ""
     ygg = yggdrasil_info() if ygg_state == "active" else None
     y_rx_s = speed_text(ygg_speed["rx"]) if ygg_speed["rx"] is not None else "0 Б/с"
     y_tx_s = speed_text(ygg_speed["tx"]) if ygg_speed["tx"] is not None else "0 Б/с"
@@ -1613,10 +2379,10 @@ def pi_cards():
             f"Швидкість: ↓ {y_rx_s} · ↑ {y_tx_s}\n"
             f"Всього (tun0): ↓ {fmt_size(tot_rx)} · ↑ {fmt_size(tot_tx)}"
         )
-        ygg_val = f"active · {ygg['up']} peers"
+        ygg_val = f"active{ygg_ver_tag} · {ygg['up']} peers"
     else:
         ygg_sub = f"tun0: ↓ {y_rx_s} · ↑ {y_tx_s}" if ygg_speed["rx_total"] is not None else None
-        ygg_val = ygg_state
+        ygg_val = f"{ygg_state}{ygg_ver_tag}"
     cards.append(card("🌐 Yggdrasil Network", ygg_val, sub=ygg_sub, color=GREEN if ygg_state == "active" else RED))
 
     temp = sys_state["cpu_temp"]
@@ -1647,9 +2413,13 @@ def pi_cards():
     if disk:
         free, total = disk
         used_pct = (total - free) / total * 100
+        d_sub = f"з {fmt_size(total)} · використано {used_pct:.0f}%"
+        b2 = last_backup_text()
+        if b2:
+            d_sub += f"\nХмарний бекап B2: {b2}"
         cards.append(card(
             "💾 Вільне місце на microSD", f"{fmt_size(free)} вільно",
-            sub=f"з {fmt_size(total)} · використано {used_pct:.0f}%",
+            sub=d_sub,
             pct=used_pct, bar_color=usage_color(used_pct)
         ))
     else:
@@ -1677,6 +2447,53 @@ def pi_cards():
         ))
     else:
         cards.append(card("📶 Wi-Fi сигнал Pi", "Недоступно", sub="Wi-Fi не використовується"))
+
+    pwr = read_power_status()
+    if pwr:
+        cards.append(card(
+            "⚡ Живлення Pi",
+            pwr["text"],
+            sub=f"vcgencmd throttled = 0x{pwr['flags']:x}",
+            color=pwr["color"]
+        ))
+
+    wd_state = service_state("wifi-watchdog.timer")
+    now_m = time.monotonic()
+    with _rl_lock:
+        active_bans = sum(1 for ts in _rl_bans.values() if ts > now_m)
+        f_blk = _funnel_stats["blocked"]
+        f_rl = _funnel_stats["rate_limited"]
+        f_bad = _funnel_stats["bad_req"]
+    tot_rej = f_blk + f_rl + f_bad
+    cards.append(card(
+        "🛡️ Захист Funnel & Watchdog",
+        f"Відбито: {tot_rej}" if tot_rej else "Активний",
+        sub=(
+            f"Блок: {f_blk} · 429: {f_rl} · 405/400: {f_bad} · Банів: {len(STATIC_BLOCKED_IPS)}+{active_bans}\n"
+            f"Wi-Fi Watchdog: {wd_state} · Telegram: {'ON' if (TG_BOT_TOKEN and TG_CHAT_ID) else 'OFF'}"
+        ),
+        color=GREEN if wd_state == "active" else YELLOW
+    ))
+
+    ls = read_load_swap()
+    if ls:
+        l1, l5, l15 = ls["l1"], ls["l5"], ls["l15"]
+        l_col = GREEN if l1 < 2.0 else YELLOW if l1 < 3.5 else RED
+        verdict = "Спокійно" if l1 < 2.0 else "Підвищено" if l1 < 3.5 else "Перевантаження"
+        if ls["swap_total"] > 0:
+            sw_pct = ls["swap_used"] / ls["swap_total"] * 100
+            sw_str = f"Swap: {fmt_size(ls['swap_used'])} / {fmt_size(ls['swap_total'])} ({sw_pct:.0f}%)"
+        else:
+            sw_str = "Swap: вимкнено"
+        cards.append(card(
+            "📊 Навантаження Pi (4 ядра) · Swap",
+            f"{l1:.2f} / 4 · {verdict}",
+            sub=f"Черга задач CPU (1/5/15 хв): {l1:.2f} / {l5:.2f} / {l15:.2f}\nНорма < 2.0 · Перевантаження > 4.0 · {sw_str}",
+            pct=clamp_pct(l1 / 4.0 * 100),
+            color=l_col, bar_color=l_col
+        ))
+    else:
+        cards.append(card("📊 Навантаження Pi (4 ядра) · Swap", "Недоступно"))
 
     cards.append(card("Час роботи", uptime_text()))
     return cards
@@ -1723,7 +2540,17 @@ def node_cards():
     else:
         cards.append(card("📻 Радіо · SNR", "—", sub=heard))
 
-    cards.append(card("🕒 Остання телеметрія", telemetry["updated"]))
+    _, _, w_age, w_off = sensor_silence_info()
+    if w_off:
+        cards.append(card(
+            "🕒 Остання телеметрія",
+            f"⚠️ Тиша {w_age} хв",
+            sub=f"Останній пакет: {telemetry['updated']}",
+            color=RED if (w_age or 0) >= 120 else YELLOW
+        ))
+    else:
+        sub_t = f"Оновлено {w_age} хв тому" if w_age is not None else None
+        cards.append(card("🕒 Остання телеметрія", telemetry["updated"], sub=sub_t))
     return cards
 
 
@@ -1753,6 +2580,20 @@ def weather_cards(rows):
         cards.append(card("Точка роси", "Нет данных"))
     else:
         cards.append(card("Точка роси", f"{dp:.2f} °C", sub=dew_comfort(dp)))
+
+    at = apparent_temp(dp_row["temperature"], dp_row["humidity"]) if dp_row else None
+    ah = abs_humidity(dp_row["temperature"], dp_row["humidity"]) if dp_row else None
+    if at is not None:
+        ah_str = f"\nАбсолютна вологість: {ah:.1f} г/м³" if ah is not None else ""
+        cards.append(card(
+            "🌡️ Відчувається як",
+            f"{at:.1f} °C",
+            sub=f"{apparent_comfort(at)}{ah_str}"
+        ))
+    else:
+        cards.append(card("🌡️ Відчувається як", "Немає даних"))
+
+    cards.append(comfort_index_card(dp_row, iaq))
     return cards
 
 
@@ -1791,6 +2632,31 @@ def radiation_cards(rows):
         ),
     ]
 
+    an = radiation_analytics(rows)
+    if an and an["annual_msv"] is not None:
+        ann = an["annual_msv"]
+        ann_col = GREEN if ann < 2.5 else YELLOW if ann < 5.0 else RED
+        an_lines = []
+        avg_parts = []
+        if an["avg24"] is not None:
+            avg_parts.append(f"24 год: {an['avg24']:.3f}")
+        if an["avg7d"] is not None:
+            avg_parts.append(f"7 дн: {an['avg7d']:.3f}")
+        if avg_parts:
+            an_lines.append("Сер. " + " · ".join(avg_parts) + " мкЗв/год")
+        if an["peak_val"] is not None:
+            an_lines.append(f"Пік 24 год: {an['peak_val']:.3f} о {an['peak_time']}")
+        cards.append(card(
+            "📈 Аналітика радіації",
+            f"~{ann:.2f} мЗв/рік",
+            sub="\n".join(an_lines),
+            color=ann_col
+        ))
+    else:
+        cards.append(card("📈 Аналітика радіації", "Збір даних…"))
+
+    cards.append(radiation_week_card(rows))
+
     bat_parts = []
     bat_pct = None
     if isinstance(bat, (int, float)):
@@ -1798,10 +2664,12 @@ def radiation_cards(rows):
         bat_pct = bat
     if isinstance(volt, (int, float)):
         bat_parts.append(f"{volt:.2f} V")
+    eta = battery_eta_text(rows)
+    bat_sub = f"TTGO T-Display LiPo\n{eta}" if eta else "TTGO T-Display LiPo"
     cards.append(card(
         "🔋 Батарея дозиметра",
         " · ".join(bat_parts) or "—",
-        sub="TTGO T-Display LiPo",
+        sub=bat_sub,
         pct=bat_pct,
         bar_color=quality_color(bat_pct) if bat_pct is not None else None
     ))
@@ -1818,7 +2686,17 @@ def radiation_cards(rows):
     else:
         cards.append(card("📶 Wi-Fi дозиметра", "—", sub="Очікування пакета MQTT"))
 
-    cards.append(card("🕒 Останнє оновлення радіації", updated, sub="Топік: geiger/telemetry"))
+    rad_age, rad_off, _, _ = sensor_silence_info()
+    if rad_off:
+        cards.append(card(
+            "🕒 Останнє оновлення радіації",
+            f"⚠️ Тиша {rad_age} хв",
+            sub=f"Останній пакет: {updated} · geiger/telemetry",
+            color=RED if (rad_age or 0) >= 60 else YELLOW
+        ))
+    else:
+        r_sub = f"Оновлено {rad_age} хв тому · geiger/telemetry" if rad_age is not None else "Топік: geiger/telemetry"
+        cards.append(card("🕒 Останнє оновлення радіації", updated, sub=r_sub))
     return cards
 
 
@@ -1850,9 +2728,15 @@ def build_payload(period):
     now = time.time()
     since = now - period
     rad_list = list(rad_history)
+    w_rows = list(weather_history)
+    trend = pressure_trend(w_rows)
+    with _events_lock:
+        ev_list = list(reversed(events[-20:]))
     return {
         "cards": build_cards(),
-        "weather": bucketize(list(weather_history), since, ("temperature", "humidity", "pressure", "iaq")),
+        "events": ev_list,
+        "weather": bucketize(w_rows, since, ("temperature", "humidity", "pressure", "iaq")),
+        "forecast": trend["forecast"] if trend else None,
         "rad3h": bucketize(rad_list, now - 3 * 3600, ("usvh", "avg3h", "cpm"), max_points=180, digits=3),
         "rad24h": bucketize(rad_list, now - 86400, ("usvh", "avg3h", "cpm"), max_points=400, digits=3),
         "system": bucketize(list(sys_history), since, ("cpu_temp", "rx", "tx")),
@@ -1894,16 +2778,22 @@ def handle_geiger_message(topic, payload):
         radiation["rssi"] = int(round(rssi))
     radiation["alarm"] = alarm
     radiation["updated"] = time.strftime("%H:%M:%S")
+    radiation["ts"] = int(now)
 
     save_json(RAD_FILE, radiation)
 
     if isinstance(usvh, (int, float)) or isinstance(cpm, (int, float)):
-        rad_history.append({
+        entry = {
             "time": int(now),
             "usvh": radiation["usvh"],
             "avg3h": radiation["avg3h"],
-            "cpm": radiation["cpm"]
-        })
+            "cpm": radiation["cpm"],
+        }
+        if isinstance(radiation.get("battery"), (int, float)):
+            entry["bat"] = radiation["battery"]
+        if isinstance(radiation.get("voltage"), (int, float)):
+            entry["volt"] = radiation["voltage"]
+        rad_history.append(entry)
         rad_history[:] = rad_history[-10080:]
         save_json(RAD_HISTORY_FILE, rad_history)
 
@@ -2010,11 +2900,7 @@ def on_message(client, userdata, msg):
             radio["src"] = from_id or "—"
             radio["updated"] = time.strftime("%d.%m %H:%M:%S")
             radio["_from_file"] = True
-            try:
-                with open(RADIO_FILE, "w") as f:
-                    json.dump(radio, f)
-            except OSError as e:
-                print(f"Radio save error: {e}", flush=True)
+            save_json(RADIO_FILE, radio)
 
         # Батарея/напряжение — только из пакетов самой вашей ноды, чтобы чужие не перезаписывали.
         if gateway_id and is_own:
@@ -2034,12 +2920,7 @@ def on_message(client, userdata, msg):
                 "snr": snr
             })
             history[:] = history[-500:]
-
-            try:
-                with open(HISTORY_FILE, "w") as f:
-                    json.dump(history, f)
-            except OSError as e:
-                print(f"History save error: {e}", flush=True)
+            save_json(HISTORY_FILE, history)
         if any(v is not None for v in values.values()):
             if values["temperature"] is not None:
                 telemetry["temperature"] = f'{values["temperature"]:.2f} °C'
@@ -2058,16 +2939,8 @@ def on_message(client, userdata, msg):
                   "iaq": values["iaq"]
               })
             weather_history[:] = weather_history[-10080:]
-            try:
-                with open(WEATHER_HISTORY_FILE, "w") as f:
-                    json.dump(weather_history, f)
-            except OSError as e:
-                  print(f"Weather history save error: {e}", flush=True)
-            try:
-                with open(TELEMETRY_FILE, "w") as f:
-                    json.dump(telemetry, f, ensure_ascii=False)
-            except OSError as e:
-                print(f"Telemetry save error: {e}", flush=True)
+            save_json(WEATHER_HISTORY_FILE, weather_history)
+            save_json(TELEMETRY_FILE, telemetry)
             last_seen = time.time()
     except Exception as e:
         print(f"MQTT message error: {e}", flush=True)
@@ -2084,21 +2957,155 @@ def mqtt_worker():
         except Exception:
             time.sleep(5)
 
+# ---------- захист Tailscale Funnel та кешування відповідей ----------
+STATIC_BLOCKED_IPS = set() | {
+    ip.strip() for ip in os.environ.get("BLOCKED_IPS", "").split(",") if ip.strip()
+}
+FUNNEL_BAN_SECONDS = 86400  # автобан на 24 години (добу)
+_rl_lock = threading.Lock()
+_rl_hits = {}       # (ip, bucket) -> deque[timestamps]
+_rl_strikes = {}    # ip -> (count, last_ts)
+_rl_bans = {}       # ip -> unban_ts
+_funnel_stats = {"blocked": 0, "rate_limited": 0, "bad_req": 0}
+
+_cache_lock = threading.Lock()
+_data_cache = {}    # period -> (ts, payload_dict, json_bytes)
+_notify_cache = {"ts": 0.0, "body": None}
+_csv_cache = {}     # (kind, period) -> (ts, csv_bytes)
+
+
+def _client_ip():
+    remote = request.remote_addr or ""
+    if remote in ("127.0.0.1", "::1"):
+        xff = request.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()
+    return remote
+
+
+def _is_funnel_request():
+    if request.headers.get("Tailscale-Funnel-Request"):
+        return True
+    if (request.remote_addr or "") in ("127.0.0.1", "::1") and request.headers.get("X-Forwarded-For"):
+        ip = _client_ip()
+        if not (ip.startswith("192.168.") or ip.startswith("10.") or ip.startswith("100.") or ip == "127.0.0.1"):
+            return True
+    return False
+
+
+def _record_strike(ip, now, reason):
+    cnt, last_ts = _rl_strikes.get(ip, (0, 0.0))
+    if now - last_ts > 300:
+        cnt = 0
+    cnt += 1
+    _rl_strikes[ip] = (cnt, now)
+    if cnt >= 8:
+        if len(_rl_bans) > 1000:
+            for k in [k for k, ts in _rl_bans.items() if ts <= now]:
+                _rl_bans.pop(k, None)
+        _rl_bans[ip] = now + FUNNEL_BAN_SECONDS
+        _rl_strikes.pop(ip, None)
+        print(f"FUNNEL BAN ip={ip} for {FUNNEL_BAN_SECONDS}s ({reason})", flush=True)
+        threading.Thread(
+            target=log_event,
+            args=(f"🛡️ Funnel автобан IP {ip} на 24 год ({reason})",),
+            kwargs={"level": "warn", "tg": False},
+            daemon=True,
+        ).start()
+
+
+@app.before_request
+def guard_funnel():
+    funnel = _is_funnel_request()
+    ip = _client_ip()
+    now = time.monotonic()
+
+    if request.method not in ("GET", "HEAD"):
+        if funnel:
+            with _rl_lock:
+                _funnel_stats["bad_req"] += 1
+                if ip not in STATIC_BLOCKED_IPS and _rl_bans.get(ip, 0.0) <= now:
+                    _record_strike(ip, now, f"method={request.method} {request.path}")
+        return Response("Method Not Allowed", status=405)
+
+    if not funnel:
+        return None
+
+    if ip in STATIC_BLOCKED_IPS:
+        with _rl_lock:
+            _funnel_stats["blocked"] += 1
+        return Response("Forbidden", status=403)
+
+    path = request.path or "/"
+    if path == "/api/export.csv":
+        bucket, limit = "csv", 6
+    elif path.startswith("/static/") or path in ("/icon-192.png", "/icon-512.png", "/manifest.json", "/sw.js"):
+        bucket, limit = "static", 60
+    else:
+        bucket, limit = "api", 30
+
+    with _rl_lock:
+        if _rl_bans.get(ip, 0.0) > now:
+            _funnel_stats["rate_limited"] += 1
+            return Response("Too Many Requests", status=429, headers={"Retry-After": "60"})
+        if ip in _rl_bans:
+            _rl_bans.pop(ip, None)
+
+        if len(_rl_hits) > 500:
+            cutoff = now - 60.0
+            for k in [k for k, dq in _rl_hits.items() if not dq or dq[-1] < cutoff]:
+                _rl_hits.pop(k, None)
+
+        dq = _rl_hits.setdefault((ip, bucket), deque())
+        cutoff = now - 60.0
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= limit:
+            _funnel_stats["rate_limited"] += 1
+            _record_strike(ip, now, f"rate {bucket} {path}")
+            return Response("Too Many Requests", status=429, headers={"Retry-After": "60"})
+        dq.append(now)
+
+    return None
+
+
+def get_cached_payload(period, ttl=10.0):
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _data_cache.get(period)
+        if entry and now - entry[0] < ttl:
+            return entry[1], entry[2]
+    payload = build_payload(period)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _cache_lock:
+        _data_cache[period] = (time.monotonic(), payload, body)
+    return payload, body
+
+
 @app.route("/")
 def index():
-    return render_template_string(HTML, initial=build_payload(DEFAULT_PERIOD))
+    payload, _ = get_cached_payload(DEFAULT_PERIOD)
+    return render_template_string(HTML, initial=payload)
 
 
 @app.route("/api/data")
 def api_data():
-    response = jsonify(build_payload(parse_period(request.args.get("period"))))
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    period = parse_period(request.args.get("period"))
+    _, body = get_cached_payload(period)
+    return Response(body, mimetype="application/json; charset=utf-8", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/api/notify")
 def api_notify():
     """Компактні дані для сповіщення та віджета Android."""
+    now = time.monotonic()
+    with _cache_lock:
+        if _notify_cache["body"] is not None and now - _notify_cache["ts"] < 5.0:
+            return Response(
+                _notify_cache["body"],
+                mimetype="application/json; charset=utf-8",
+                headers={"Cache-Control": "no-store"}
+            )
     usvh = radiation.get("usvh")
     status_text, _ = rad_level(usvh)
     rows = list(weather_history)
@@ -2106,6 +3113,7 @@ def api_notify():
     pressure = last_value(rows, "pressure")
     temp = last_value(rows, "temperature")
     hum = last_value(rows, "humidity")
+    iaq = last_value(rows, "iaq")
     cpu_t = sys_state.get("cpu_temp")
     rad_bat = radiation.get("battery")
     node_bats = [
@@ -2121,6 +3129,12 @@ def api_notify():
 
     storm = bool(trend and trend.get("delta") is not None and trend["delta"] <= -3.5)
     cpu_hot = bool(isinstance(cpu_t, (int, float)) and cpu_t >= 75.0)
+    rad_age, rad_off, w_age, w_off = sensor_silence_info()
+    off_parts = []
+    if rad_off:
+        off_parts.append(f"дозиметр ({rad_age} хв)")
+    if w_off:
+        off_parts.append(f"погода ({w_age} хв)")
     out = {
         "usvh": usvh,
         "avg3h": radiation.get("avg3h"),
@@ -2129,10 +3143,15 @@ def api_notify():
         "storm_alert": storm,
         "cpu_alert": cpu_hot,
         "bat_alert": low_bat is not None,
+        "offline_alert": bool(off_parts),
+        "rad_offline": rad_off,
+        "weather_offline": w_off,
+        "offline_text": ", ".join(off_parts),
         "low_bat_pct": low_bat,
         "cpu_temp": round(cpu_t, 1) if isinstance(cpu_t, (int, float)) else None,
         "temperature": round(temp, 1) if isinstance(temp, (int, float)) else None,
         "humidity": round(hum, 0) if isinstance(hum, (int, float)) else None,
+        "iaq": round(iaq, 0) if isinstance(iaq, (int, float)) else None,
         "rad_updated": radiation.get("updated"),
         "pressure": round(pressure, 1) if isinstance(pressure, (int, float)) else None,
         "trend_arrow": trend["arrow"] if trend else "…",
@@ -2142,34 +3161,53 @@ def api_notify():
         "trend_hint": trend["hint"] if trend else "",
         "server_time": time.strftime("%H:%M"),
     }
-    response = jsonify(out)
-    response.headers["Cache-Control"] = "no-store"
-    return response
+    body = json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    with _cache_lock:
+        _notify_cache["ts"] = time.monotonic()
+        _notify_cache["body"] = body
+    return Response(body, mimetype="application/json; charset=utf-8", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/api/export.csv")
 def api_export_csv():
     """Експорт історії вимірювань у CSV (з UTF-8 BOM для Excel)."""
     kind = request.args.get("type", "radiation")
+    if kind not in ("radiation", "weather", "system"):
+        if _is_funnel_request():
+            ip = _client_ip()
+            with _rl_lock:
+                _funnel_stats["bad_req"] += 1
+                _record_strike(ip, time.monotonic(), f"bad csv type={kind}")
+        return Response("Bad Request", status=400)
     period = parse_period(request.args.get("period"))
-    since = time.time() - period
-    if kind == "weather":
-        rows = [r for r in list(weather_history) if r.get("time", 0) >= since]
-        cols = ["temperature", "humidity", "pressure", "iaq"]
-    elif kind == "system":
-        rows = [r for r in list(sys_history) if r.get("time", 0) >= since]
-        cols = ["cpu_temp", "rx", "tx"]
-    else:
-        kind = "radiation"
-        rows = [r for r in list(rad_history) if r.get("time", 0) >= since]
-        cols = ["usvh", "avg3h", "cpm"]
+    cache_key = (kind, period)
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _csv_cache.get(cache_key)
+        if entry and now - entry[0] < 30.0:
+            csv_data = entry[1]
+        else:
+            csv_data = None
+    if csv_data is None:
+        since = time.time() - period
+        if kind == "weather":
+            rows = [r for r in list(weather_history) if r.get("time", 0) >= since]
+            cols = ["temperature", "humidity", "pressure", "iaq"]
+        elif kind == "system":
+            rows = [r for r in list(sys_history) if r.get("time", 0) >= since]
+            cols = ["cpu_temp", "rx", "tx"]
+        else:
+            rows = [r for r in list(rad_history) if r.get("time", 0) >= since]
+            cols = ["usvh", "avg3h", "cpm"]
 
-    lines = ["time_iso," + ",".join(cols)]
-    for r in rows:
-        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.get("time", 0)))
-        vals = [("" if r.get(c) is None else str(r.get(c))) for c in cols]
-        lines.append(ts + "," + ",".join(vals))
-    csv_data = "\ufeff" + "\n".join(lines) + "\n"
+        lines = ["time_iso," + ",".join(cols)]
+        for r in rows:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r.get("time", 0)))
+            vals = [("" if r.get(c) is None else str(r.get(c))) for c in cols]
+            lines.append(ts + "," + ",".join(vals))
+        csv_data = ("\ufeff" + "\n".join(lines) + "\n").encode("utf-8")
+        with _cache_lock:
+            _csv_cache[cache_key] = (time.monotonic(), csv_data)
     return Response(
         csv_data,
         mimetype="text/csv; charset=utf-8",
@@ -2234,6 +3272,7 @@ def service_worker():
 
 
 if __name__ == "__main__":
+    log_event("🚀 Сервер Mesh Monitor запущено", level="info", tg=False)
     threading.Thread(target=mqtt_worker, daemon=True).start()
     threading.Thread(target=sampler, daemon=True).start()
     app.run(host="0.0.0.0", port=8080, debug=False)
