@@ -39,7 +39,7 @@ ESP32 TTGO T-Display (СБМ-20) ──▶ MQTT (geiger/telemetry) ──┐
   - **Віджет головного екрана (4×1)**: іконка барометра (`ic_barometer.png`), поточна радіація, тенденція тиску, перемикання метрики (`hPa / °C / IAQ`) та прозорість фону (`0%`–`90%`).
 - **Прошивка дозиметра (`esp32/geiger_esp32_mqtt.ino`)**
   - Підрахунок імпульсів із трубки СБМ-20 на ESP32 TTGO T-Display (сумісність з **ESP32 Arduino Core 3.x**), точний замер батареї через `analogReadMilliVolts()` + EMA і криву LiPo.
-  - Публікація телеметрії в локальний MQTT-брокер, Telegram-сповіщення та опційне відправлення в зовнішні сервіси (GMCMap, Radmon, ThingSpeak).
+  - Публікація телеметрії в локальний MQTT-брокер, Telegram-сповіщення (підтвердження тривоги за 3 хв поспіль ≥ `0.30 мкЗв/год`) та опційне відправлення в зовнішні сервіси (GMCMap, Radmon, ThingSpeak).
 
 ### 📂 Структура репозиторію
 
@@ -116,7 +116,7 @@ Meshtastic Nodes (LoRa/MQTT)  ──▶ MQTT (msh/#)             ──┘      
   - **Home-Screen Widget (4×1)**: custom barometer icon (`ic_barometer.png`), radiation level, pressure trend, switchable metric (`hPa / °C / IAQ`), and configurable transparency (`0%`–`90%`).
 - **ESP32 Geiger Firmware (`esp32/geiger_esp32_mqtt.ino`)**
   - Pulse counting from an SBM-20 Geiger-Müller tube on ESP32 TTGO T-Display (**ESP32 Arduino Core 3.x** compatible) with `analogReadMilliVolts()` + EMA LiPo battery curve.
-  - Publishes telemetry to a local MQTT broker, sends Telegram alerts, and optionally forwards readings to GMCMap, Radmon, and ThingSpeak.
+  - Publishes telemetry to a local MQTT broker, sends Telegram alerts (3-minute consecutive confirmation ≥ `0.30 µSv/h`), and optionally forwards readings to GMCMap, Radmon, and ThingSpeak.
 
 ### 📂 Repository Structure
 

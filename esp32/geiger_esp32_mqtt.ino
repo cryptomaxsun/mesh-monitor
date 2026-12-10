@@ -40,6 +40,8 @@ const int DAYLIGHT_OFFSET_SEC = 3600; // летнее время (+1 час)
 
 #define CONV_FACTOR 0.0057f
 const float ALARM_THRESHOLD = 0.30f;
+const int ALARM_CONFIRM_MINUTES = 3; // сколько минут подряд >= порога для тревоги
+int alarmHighMinutes = 0;
 bool isAlarmActive = false;
 
 // Функция URL-кодирования (обязательно добавить!)
@@ -245,17 +247,24 @@ bot.sendMessage(CHAT_ID, text, "Markdown");
 }
 
 void checkRadiationAlarm() {
-if (currentuSvh >= ALARM_THRESHOLD && !isAlarmActive) {
-isAlarmActive = true;
-String msg = "🚨 **УВАГА! РАДІАЦІЙНА ТРИВОГА!** 🚨\n\n";
-msg += "Рівень вище 0.30 мкЗв/г!\n";
-msg += "Зараз: **" + String(currentuSvh, 3) + " мкЗв/г**";
-sendTelegramMessage(msg);
-}
-else if (currentuSvh < (ALARM_THRESHOLD - 0.05f) && isAlarmActive) {
-isAlarmActive = false;
-sendTelegramMessage("✅ Фон повернувся до норми: " + String(currentuSvh, 3) + " мкЗв/г");
-}
+  if (currentuSvh >= ALARM_THRESHOLD) {
+    if (!isAlarmActive) {
+      alarmHighMinutes++;
+      if (alarmHighMinutes >= ALARM_CONFIRM_MINUTES) {
+        isAlarmActive = true;
+        String msg = "🚨 **УВАГА! РАДІАЦІЙНА ТРИВОГА!** 🚨\n\n";
+        msg += "Рівень вище " + String(ALARM_THRESHOLD, 2) + " мкЗв/г вже " + String(ALARM_CONFIRM_MINUTES) + " хв поспіль!\n";
+        msg += "Зараз: **" + String(currentuSvh, 3) + " мкЗв/г**";
+        sendTelegramMessage(msg);
+      }
+    }
+  } else {
+    alarmHighMinutes = 0;
+    if (currentuSvh < (ALARM_THRESHOLD - 0.05f) && isAlarmActive) {
+      isAlarmActive = false;
+      sendTelegramMessage("✅ Фон повернувся до норми: " + String(currentuSvh, 3) + " мкЗв/г");
+    }
+  }
 }
 
 void handleTelegramCommands(int numNewMessages) {
@@ -284,10 +293,10 @@ else if (text == "/stats") {
 bot.sendMessage(chat_id, "📈 Середнє за 3 години: " + String(avg3HuSvh, 3) + " мкЗв/г", "");
 }
 else if (text == "/settings") {
-bot.sendMessage(chat_id, "⚙️ Поріг тривоги: " + String(ALARM_THRESHOLD, 2) + " мкЗв/г", "");
+bot.sendMessage(chat_id, "⚙️ Поріг тривоги: " + String(ALARM_THRESHOLD, 2) + " мкЗв/г (" + String(ALARM_CONFIRM_MINUTES) + " хв поспіль)", "");
 }
 else if (text == "/help") {
-bot.sendMessage(chat_id, "ℹ️ TTGO T-Display + GGreg20 + СБМ-20\nТревога при > 0.30 мкЗв/г ", "");
+bot.sendMessage(chat_id, "ℹ️ TTGO T-Display + GGreg20 + СБМ-20\nТривога при >= " + String(ALARM_THRESHOLD, 2) + " мкЗв/г протягом " + String(ALARM_CONFIRM_MINUTES) + " хв", "");
 }
 }
 }
@@ -361,7 +370,7 @@ String statusText = "Радиация: " + String(currentuSvh, 3) + " uSv/h";
 statusText += " | CPM: " + String((int)currentCPM);
 statusText += " | Батарея: " + String(batteryPercent) + "%";
 
-if (currentuSvh >= ALARM_THRESHOLD) {
+if (isAlarmActive) {
 statusText = "ТРЕВОГА! " + statusText;
 }
 
