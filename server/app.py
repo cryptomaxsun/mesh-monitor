@@ -906,7 +906,7 @@ _alert_state = {
     "last_ban_tg": 0.0,
 }
 
-tinygs_state = {"packets_total": 0, "packets_today": 0, "today": "", "last_sig": "", "last_pkt": None}
+tinygs_state = {"packets_total": 0, "packets_today": 0, "today": "", "last_sig": "", "last_pkt": None, "send_crc_err": True}
 tinygs_packets = []
 tinygs_daily = {}
 try:
@@ -1109,6 +1109,7 @@ def get_tinygs(force=False):
             _tinygs_cache["time"] = now
             _tinygs_cache["data"] = data_out
             _tinygs_cache["fails"] = 0
+            send_crc = bool(tinygs_state.get("send_crc_err", True))
 
         tgs_bot = TINYGS_TG_BOT_TOKEN or None
         if _alert_state.get("tinygs_offline"):
@@ -1118,10 +1119,11 @@ def get_tinygs(force=False):
                 level="ok", tg=bool(TINYGS_TG_BOT_TOKEN and TINYGS_TG_NOTIFY), tg_token=tgs_bot
             )
         if new_pkt_msg:
+            should_tg = bool(TINYGS_TG_NOTIFY and (not new_pkt_silent or send_crc))
             log_event(
                 new_pkt_msg,
                 level=new_pkt_level,
-                tg=TINYGS_TG_NOTIFY,
+                tg=should_tg,
                 tg_text=new_pkt_tg,
                 tg_token=tgs_bot,
                 tg_silent=new_pkt_silent,
@@ -3965,8 +3967,195 @@ def service_worker():
     return Response(sw_code, mimetype="application/javascript")
 
 
+def format_tinygs_status():
+    """Відповідь на команду /status у TinyGS Telegram-боті."""
+    t = get_tinygs(force=True)
+    if not t:
+        return "🛰️ TinyGS не налаштовано (не вказано TINYGS_HOST)."
+    with _tinygs_lock:
+        crc_on = bool(tinygs_state.get("send_crc_err", True))
+    crc_txt = "УВІМК (тихо)" if crc_on else "ВИМК (лише CRC OK)"
+
+    if not t.get("online"):
+        lines = [
+            "🔴 Станція TinyGS зараз офлайн",
+            f"Хост: {TINYGS_HOST}",
+            f"Сповіщення CRC error (/crc): {crc_txt}",
+        ]
+        lp = t.get("last_pkt")
+        if isinstance(lp, dict):
+            lines.append(
+                f"Останній пакет: {lp.get('sat', '—')} · {lp.get('date', '')} {lp.get('time', '')} "
+                f"(SNR {lp.get('snr', '—')} дБ)"
+            )
+        return "\n".join(lines)
+
+    wifi = t.get("wifi_rssi")
+    wifi_txt = f"{int(round(wifi))} dBm" if isinstance(wifi, (int, float)) else "—"
+    noise = t.get("noise")
+    noise_txt = f"{noise:.1f} dBm" if isinstance(noise, (int, float)) else "—"
+    el = t.get("el_deg")
+    el_note = " (над горизонтом!)" if isinstance(el, (int, float)) and el > 0 else ""
+    mod = t.get("mod") or "LoRa"
+    mod_p = f"{mod} SF{t.get('p1', '—')} · CR{t.get('p2', '—')} · BW {t.get('bw', '—')} кГц" if mod.lower() == "lora" else f"{mod} · BW {t.get('bw', '—')} кГц"
+
+    lines = [
+        f"🛰️ Станція: {t.get('station', 'TinyGS')} (v{t.get('fw', '?')})",
+        f"Статус: Онлайн · Радіо {t.get('radio', '—')} · MQTT {t.get('mqtt', '—')}",
+        f"Wi-Fi: {wifi_txt} ({TINYGS_HOST})",
+        f"Супутник: {t.get('sat', '—')}",
+        f"Азимут / кут: {t.get('az_el', '—')}{el_note}",
+        f"Модем: {t.get('freq', '433')} МГц · {mod_p}",
+        f"Шум ефіру: {noise_txt}",
+        f"Фільтр CRC error (/crc): {crc_txt}",
+    ]
+    lp = t.get("last_pkt")
+    if isinstance(lp, dict):
+        p_note = (lp.get("note") or "").strip()
+        p_st = "⚠️ CRC err" if "crc" in p_note.lower() else "✅ CRC OK"
+        lines.append(
+            f"Останній пакет: {lp.get('sat', '—')} · {lp.get('date', '')} {lp.get('time', '')} "
+            f"(SNR {lp.get('snr', '—')} дБ · {p_st})"
+        )
+    if TINYGS_STATION_URL:
+        lines.append(f"🔗 {TINYGS_STATION_URL}")
+    return "\n".join(lines)
+
+
+def format_tinygs_today():
+    """Відповідь на команду /today у TinyGS Telegram-боті."""
+    now = time.time()
+    lt = time.localtime(now)
+    today_key = time.strftime("%Y-%m-%d", lt)
+    since_24 = now - 86400
+    with _tinygs_lock:
+        d = dict(tinygs_daily.get(today_key) or {})
+        tot_all = int(tinygs_state.get("packets_total") or 0)
+        pkts_24 = [p for p in tinygs_packets if isinstance(p.get("time"), (int, float)) and p["time"] >= since_24]
+        crc_on = bool(tinygs_state.get("send_crc_err", True))
+
+    d_tot = int(d.get("total") or 0)
+    d_ok = int(d.get("ok") or 0)
+    d_crc = int(d.get("crc") or 0)
+
+    t24 = len(pkts_24)
+    ok24 = sum(1 for p in pkts_24 if p.get("crc_ok"))
+    crc24 = t24 - ok24
+    noise_vals = [
+        r["tinygs_noise"] for r in list(sys_history)
+        if r.get("time", 0) >= since_24 and isinstance(r.get("tinygs_noise"), (int, float))
+    ]
+
+    lines = [
+        f"🛰️ TinyGS · Статистика на {time.strftime('%d.%m %H:%M', lt)}",
+        _format_ok_line("Сьогодні з 00:00", d_tot, d_ok, d_crc),
+        _format_ok_line("За останні 24 год", t24, ok24, crc24),
+        f"Всього з моменту запуску: {tot_all}",
+    ]
+    best = d.get("best")
+    if isinstance(best, dict) and isinstance(best.get("snr"), (int, float)):
+        b_ok = "CRC OK" if best.get("crc_ok") else "CRC err"
+        lines.append(
+            f"Найкращий за сьогодні: {best.get('sat', '—')} (SNR {best['snr']:.2f} дБ · RSSI {best.get('rssi', '—')} dBm · {b_ok})"
+        )
+    sats = d.get("sats") or {}
+    if sats:
+        top_sats = ", ".join(f"{k} ({v})" for k, v in sorted(sats.items(), key=lambda x: -x[1])[:6])
+        lines.append(f"Супутники сьогодні: {top_sats}")
+    if noise_vals:
+        lines.append(f"Шум ефіру 24 год: сер. {sum(noise_vals)/len(noise_vals):.1f} dBm (мін. {min(noise_vals):.1f} dBm)")
+    lines.append(f"Фільтр CRC error (/crc): {'УВІМК' if crc_on else 'ВИМК'}")
+    return "\n".join(lines)
+
+
+def toggle_tinygs_crc_notify():
+    """Перемикає сповіщення про пакети з CRC error в окремому боті."""
+    with _tinygs_lock:
+        cur = bool(tinygs_state.get("send_crc_err", True))
+        nxt = not cur
+        tinygs_state["send_crc_err"] = nxt
+        save_json(TINYGS_STATE_FILE, tinygs_state)
+    if nxt:
+        return (
+            "🔔 Сповіщення про пакети з CRC error УВІМКНЕНО (надходять без звуку).\n"
+            "Вимкнути повторно: /crc"
+        )
+    return (
+        "🔕 Сповіщення про пакети з CRC error ВИМКНЕНО — у Telegram надходитимуть лише чисті CRC OK.\n"
+        "(У журнал подій і на графіки вони продовжують записуватись. Повернути: /crc)"
+    )
+
+
+def tinygs_bot_poller():
+    """Інтерактивний прийом команд (/status, /today, /crc, /help) для окремого TinyGS-бота."""
+    if not TINYGS_TG_BOT_TOKEN or TINYGS_TG_BOT_TOKEN == TG_BOT_TOKEN or not TG_CHAT_ID:
+        return
+    offset = 0
+    try:
+        skip_url = (
+            f"https://api.telegram.org/bot{TINYGS_TG_BOT_TOKEN}/getUpdates"
+            f"?offset=-1&limit=1&timeout=0&allowed_updates=%5B%22message%22%5D"
+        )
+        with urllib.request.urlopen(skip_url, timeout=10) as resp:
+            init_data = json.loads(resp.read().decode("utf-8", "replace"))
+        res0 = init_data.get("result") or []
+        if res0:
+            offset = int(res0[-1]["update_id"]) + 1
+    except Exception as e:
+        print(f"TinyGS bot init error: {e}", flush=True)
+
+    help_text = (
+        "🛰️ Команди бота TinyGS 433 МГц:\n"
+        "/status — стан станції, поточний супутник, частота й шум ефіру\n"
+        "/today — статистика за сьогодні та останні 24 год (% CRC OK)\n"
+        "/crc — увімкнути або вимкнути сповіщення про CRC error\n"
+        "/help — ця підказка"
+    )
+
+    while True:
+        try:
+            url = (
+                f"https://api.telegram.org/bot{TINYGS_TG_BOT_TOKEN}/getUpdates"
+                f"?offset={offset}&limit=10&timeout=25&allowed_updates=%5B%22message%22%5D"
+            )
+            with urllib.request.urlopen(url, timeout=35) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            if not data.get("ok"):
+                time.sleep(5)
+                continue
+            for upd in data.get("result") or []:
+                uid = int(upd.get("update_id") or 0)
+                if uid >= offset:
+                    offset = uid + 1
+                msg = upd.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                cid = str((msg.get("chat") or {}).get("id") or "")
+                if cid != str(TG_CHAT_ID):
+                    continue
+                text = (msg.get("text") or "").strip()
+                if not text.startswith("/"):
+                    continue
+                cmd = text.split()[0].split("@")[0].lower()
+                if cmd == "/status":
+                    reply = format_tinygs_status()
+                elif cmd == "/today":
+                    reply = format_tinygs_today()
+                elif cmd == "/crc":
+                    reply = toggle_tinygs_crc_notify()
+                elif cmd in ("/start", "/help"):
+                    reply = help_text
+                else:
+                    continue
+                send_telegram(reply, token=TINYGS_TG_BOT_TOKEN, silent=False)
+        except Exception as e:
+            print(f"TinyGS bot poll error: {e}", flush=True)
+            time.sleep(5)
+
+
 if __name__ == "__main__":
     log_event("🚀 Сервер Mesh Monitor запущено", level="info", tg=False)
     threading.Thread(target=mqtt_worker, daemon=True).start()
     threading.Thread(target=sampler, daemon=True).start()
+    threading.Thread(target=tinygs_bot_poller, daemon=True).start()
     app.run(host="0.0.0.0", port=8080, debug=False)
