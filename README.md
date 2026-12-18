@@ -10,7 +10,7 @@
 
 ## 🇺🇦 Українська
 
-**Mesh Monitor** — це автономна система моніторингу радіаційного фону, метеоданих (температура, вологість, тиск, IAQ), стану вузлів **Meshtastic**, мережі **Reticulum (RNS)** та системних параметрів **Raspberry Pi** з веб-панеллю, нативним Android-додатком, фоновими сповіщеннями та віджетом головного екрана.
+**Mesh Monitor** — це автономна система моніторингу радіаційного фону, метеоданих (температура, вологість, тиск, IAQ), супутників **TinyGS (433 МГц)**, вузлів **Meshtastic**, мережі **Reticulum (RNS)** та системних параметрів **Raspberry Pi** з веб-панеллю, нативним Android-додатком, фоновими сповіщеннями та віджетом головного екрана.
 
 ### 🧱 Архітектура проєкту
 
@@ -27,8 +27,9 @@ ESP32 TTGO T-Display (СБМ-20) ──▶ MQTT (geiger/telemetry) ──┐
 - **Веб-дашборд (`server/app.py`)**
   - Адаптивні графіки (лінії, свічки OHLC, діапазони min–max, режим `✨ Авто`) з підтримкою зуму та дотику на мобільних пристроях (`chart.umd.min.js`, `hammer.min.js`, `chartjs-plugin-zoom.min.js` працюють локально без інтернету).
   - Неонова шапка (hero-блок з логотипом Raspberry Pi та живим статусом), автоматичне вирівнювання сітки карток і кольорові пороги на графіках.
-  - Детальна адаптивна шкала радіації (`0.05 мкЗв/год`), аналітика за 24 год / 7 дн (`мЗв/рік`, `мкЗв/добу`, пік, запас до порогу) і прогноз залишку заряду батареї дозиметра.
+  - Детальна адаптивна шкала радіації (`0.05 мкЗв/год`), аналітика за 24 год / 7 дн (`мЗв/рік`, `мкЗв/добу`, текстова оцінка безпеки `Норма / Безпечно`, орієнтири норм, пік, запас до порогу) і прогноз залишку заряду батареї дозиметра.
   - Барометр із відстеженням тенденції тиску, штормовим попередженням (≥ `3.5 hPa`) та **прогнозом погоди на 6–12 годин**; індекс комфорту, відчувана температура та абсолютна вологість.
+  - Інтеграція **TinyGS (433 МГц)**: 4 картки супутникової станції (`http://<TINYGS_HOST>/wm`), 2 графіки (сигнал прийнятих пакетів `SNR` з відміткою `CRC OK / CRC error` + рівень шуму ефіру 433 МГц), окремий Telegram-бот (`TINYGS_TG_BOT_TOKEN`, тихі `CRC error`) і щоденне зведення о 20:00 (`TINYGS_SUMMARY_HOUR`).
   - Моніторинг вузлів Meshtastic, стану **Reticulum** (версія `rnsd`, маршрути, клієнти, статистика **RNode LoRa**), **Yggdrasil** (версія, піри, трафік `tun0`), живлення (`get_throttled`), **Load & Swap** Raspberry Pi.
   - Контроль «тиші» датчиків, журнал подій (`events.json`), захист **Tailscale Funnel** (rate-limit, автобан, кеш відповідей), опційні єдині Telegram-алерти (`TG_BOT_TOKEN`, `TG_CHAT_ID`) та експорт у CSV (`/api/export.csv`).
 - **Android-додаток (`android/`, v4.5)**
@@ -69,6 +70,11 @@ ESP32 TTGO T-Display (СБМ-20) ──▶ MQTT (geiger/telemetry) ──┐
 cd server
 pip install -r requirements.txt
 export MQTT_PASSWORD="your_mqtt_password"
+# Опціонально — Telegram-алерти та станція TinyGS (433 МГц):
+# export TG_BOT_TOKEN="your_bot_token" TG_CHAT_ID="your_chat_id"
+# export TINYGS_HOST="192.168.0.x" TINYGS_USER="admin" TINYGS_PASS="your_tinygs_pass"
+# export TINYGS_STATION_URL="https://app.tinygs.com/station/your_station"
+# export TINYGS_TG_BOT_TOKEN="your_tinygs_bot_token" TINYGS_SUMMARY_HOUR="20"
 python3 app.py
 ```
 Для автозапуску рекомендується налаштувати `systemd`-сервіс (`mesh-monitor.service`).
@@ -87,7 +93,7 @@ python build_apk36.py
 
 ## 🇬🇧 English
 
-**Mesh Monitor** is a self-hosted monitoring system for radiation background, weather telemetry (temperature, humidity, barometric pressure, IAQ), **Meshtastic** nodes, **Reticulum (RNS)** network status, and **Raspberry Pi** system health — featuring an offline-ready web dashboard, a native Android app with background alerts, and a home-screen widget.
+**Mesh Monitor** is a self-hosted monitoring system for radiation background, weather telemetry (temperature, humidity, barometric pressure, IAQ), **TinyGS (433 MHz)** satellite tracking, **Meshtastic** nodes, **Reticulum (RNS)** network status, and **Raspberry Pi** system health — featuring an offline-ready web dashboard, a native Android app with background alerts, and a home-screen widget.
 
 ### 🧱 Architecture
 
@@ -104,8 +110,9 @@ Meshtastic Nodes (LoRa/MQTT)  ──▶ MQTT (msh/#)             ──┘      
 - **Web Dashboard (`server/app.py`)**
   - Responsive charts (line, OHLC candlesticks, min–max bands, `✨ Auto` mode) with touch & zoom support using locally hosted `chart.umd.min.js`, `hammer.min.js`, and `chartjs-plugin-zoom.min.js` (works offline).
   - Neon hero header with Raspberry Pi SVG emblem and live status pill, automatic even card layout, and threshold zones on charts.
-  - Fine-grained adaptive radiation Y-axis (`0.05 µSv/h`), 24h / 7-day analytics (`mSv/year`, `µSv/day`, peak, alarm margin), and battery runtime ETA.
+  - Fine-grained adaptive radiation Y-axis (`0.05 µSv/h`), 24h / 7-day analytics (`mSv/year`, `µSv/day`, safety status labels, dose norms, peak, alarm margin), and battery runtime ETA.
   - Barometer trend tracking, storm warning alerts (≥ `3.5 hPa` drop), and **6–12h weather forecast**; comfort index, apparent temperature, and absolute humidity.
+  - **TinyGS (433 MHz)** groundstation integration: 4 live station cards (`http://<TINYGS_HOST>/wm`), 2 charts (`SNR` packet scatter with `CRC OK / CRC error` + 433 MHz noise floor), dedicated Telegram bot alerts (`TINYGS_TG_BOT_TOKEN`, silent `CRC error`), and daily summary (`TINYGS_SUMMARY_HOUR=20`).
   - Monitoring for Meshtastic nodes, **Reticulum** (`rnsd` version, routes, clients, **RNode LoRa** stats), **Yggdrasil** (`tun0` peers/traffic), Raspberry Pi power (`get_throttled`), and **Load & Swap**.
   - Sensor silence detection, event log (`events.json`), **Tailscale Funnel** guard (rate-limit, auto-ban, response cache), optional unified Telegram alerts (`TG_BOT_TOKEN`, `TG_CHAT_ID`), and CSV export (`/api/export.csv`).
 - **Android App (`android/`, v4.5)**
@@ -146,6 +153,11 @@ Meshtastic Nodes (LoRa/MQTT)  ──▶ MQTT (msh/#)             ──┘      
 cd server
 pip install -r requirements.txt
 export MQTT_PASSWORD="your_mqtt_password"
+# Опціонально — Telegram-алерти та станція TinyGS (433 МГц):
+# export TG_BOT_TOKEN="your_bot_token" TG_CHAT_ID="your_chat_id"
+# export TINYGS_HOST="192.168.0.x" TINYGS_USER="admin" TINYGS_PASS="your_tinygs_pass"
+# export TINYGS_STATION_URL="https://app.tinygs.com/station/your_station"
+# export TINYGS_TG_BOT_TOKEN="your_tinygs_bot_token" TINYGS_SUMMARY_HOUR="20"
 python3 app.py
 ```
 For production use, run it as a `systemd` service (`mesh-monitor.service`).

@@ -2,6 +2,7 @@ import os
 import re
 import json
 import math
+import base64
 import bisect
 import logging
 import subprocess
@@ -527,10 +528,11 @@ def radiation_week_card(rows):
     ref = cur if isinstance(cur, (int, float)) else avg7
     margin_pct = max(0, int(round((1.0 - ref / 0.30) * 100)))
     col = GREEN if avg7 <= 0.20 else YELLOW if avg7 < 0.30 else RED
+    w_label = "Безпечно" if avg7 <= 0.20 else "Підвищено" if avg7 < 0.30 else "Небезпечно"
     return card(
         "📅 Статистика за 7 днів",
-        f"~{daily_usv:.2f} мкЗв/добу",
-        sub=f"Мін {min7:.3f} · Сер {avg7:.3f} · Макс {max7:.3f} мкЗв/год\nЗапас до порогу 0.30: {margin_pct}%",
+        f"~{daily_usv:.2f} мкЗв/добу · {w_label}",
+        sub=f"Мін {min7:.3f} · Сер {avg7:.3f} · Макс {max7:.3f} мкЗв/год\nНорма до 7.2 мкЗв/добу · Запас до 0.30: {margin_pct}%",
         color=col
     )
 
@@ -836,6 +838,15 @@ SYS_SAVE_SECONDS = 1800       # как часто сохранять истор�
 SYS_HISTORY_MAX = 10080       # 7 суток по минуте
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+TINYGS_HOST = os.environ.get("TINYGS_HOST", "").strip()
+TINYGS_USER = os.environ.get("TINYGS_USER", "admin").strip()
+TINYGS_PASS = os.environ.get("TINYGS_PASS", "").strip()
+TINYGS_STATION_URL = os.environ.get("TINYGS_STATION_URL", "").strip()
+TINYGS_TG_NOTIFY = os.environ.get("TINYGS_TG_NOTIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+TINYGS_TG_BOT_TOKEN = os.environ.get("TINYGS_TG_BOT_TOKEN", "").strip()
+TINYGS_SUMMARY_HOUR = int(os.environ.get("TINYGS_SUMMARY_HOUR", "20") or 20)
+TINYGS_STATE_FILE = "/home/example/mesh-monitor/tinygs_state.json"
+TINYGS_PACKETS_FILE = "/home/example/mesh-monitor/tinygs_packets.json"
 telemetry = {
     "temperature": "Нет данных",
     "humidity": "Нет данных",
@@ -889,9 +900,220 @@ _alert_state = {
     "rad_alarm": False,
     "rad_offline": False,
     "weather_offline": False,
+    "tinygs_offline": False,
     "svc": {},
     "last_ban_tg": 0.0,
 }
+
+tinygs_state = {"packets_total": 0, "packets_today": 0, "today": "", "last_sig": "", "last_pkt": None}
+tinygs_packets = []
+try:
+    with open(TINYGS_STATE_FILE, "r") as f:
+        saved_tgs = json.load(f)
+    if isinstance(saved_tgs, dict):
+        tinygs_state.update(saved_tgs)
+except (OSError, ValueError):
+    pass
+
+_tinygs_lock = threading.Lock()
+_tinygs_cache = {"time": 0.0, "data": None, "fails": 0}
+
+
+def _strip_tags(text):
+    return re.sub(r"<[^>]*>", "", str(text or "")).strip()
+
+
+def _parse_el_deg(az_el_str):
+    m = re.search(r"/\s*(-?\d+(?:\.\d+)?)", str(az_el_str or ""))
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def get_tinygs(force=False):
+    """Живі дані зі станції TinyGS у локальній мережі (http://<TINYGS_HOST>/wm, кеш 20 с)."""
+    if not TINYGS_HOST:
+        return None
+    now = time.time()
+    with _tinygs_lock:
+        if not force and _tinygs_cache["data"] is not None and (now - _tinygs_cache["time"]) < 20:
+            return dict(_tinygs_cache["data"])
+
+    url = f"http://{TINYGS_HOST}/wm"
+    req = urllib.request.Request(url, headers={"User-Agent": "MeshMonitor/1.0"})
+    if TINYGS_PASS:
+        token = base64.b64encode(f"{TINYGS_USER}:{TINYGS_PASS}".encode("utf-8")).decode("ascii")
+        req.add_header("Authorization", f"Basic {token}")
+
+    try:
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            raw = resp.read().decode("utf-8", "replace").strip()
+        parts = [_strip_tags(x) for x in raw.split(",")]
+        if len(parts) < 24:
+            raise ValueError(f"TinyGS /wm fields={len(parts)}")
+
+        def _f(idx):
+            try:
+                return float(parts[idx])
+            except (IndexError, ValueError):
+                return None
+
+        mod = parts[2] or "LoRa"
+        freq = parts[3] or "433"
+        offset = parts[4]
+        p1 = parts[5]
+        p2 = parts[6]
+        bw = parts[7]
+        station = parts[8] or "TinyGS"
+        fw = parts[9]
+        mqtt_st = parts[10] or "—"
+        wifi_rssi = _f(11)
+        radio_st = parts[12] or "—"
+        noise_dbm = _f(13)
+        sat = parts[14] or "—"
+        lat_lon = parts[15]
+        az_el = parts[16]
+        el_deg = _parse_el_deg(az_el)
+        doppler = parts[17]
+        pkt_time = parts[20]
+        pkt_rssi = parts[21]
+        pkt_snr = parts[22]
+        pkt_ferr = parts[23]
+        pkt_note = parts[24] if len(parts) > 24 else ""
+
+        today_str = time.strftime("%Y-%m-%d", time.localtime(now))
+        new_pkt_msg = None
+        new_pkt_tg = None
+        new_pkt_silent = False
+        new_pkt_level = "ok"
+        with _tinygs_lock:
+            if tinygs_state.get("today") != today_str:
+                tinygs_state["today"] = today_str
+                tinygs_state["packets_today"] = 0
+            if pkt_time and pkt_time.lower() != "waiting":
+                sig = f"{pkt_time}|{pkt_rssi}|{pkt_snr}|{pkt_ferr}"
+                if sig != tinygs_state.get("last_sig"):
+                    tinygs_state["last_sig"] = sig
+                    tinygs_state["packets_total"] = int(tinygs_state.get("packets_total") or 0) + 1
+                    tinygs_state["packets_today"] = int(tinygs_state.get("packets_today") or 0) + 1
+                    tinygs_state["last_pkt"] = {
+                        "sat": sat,
+                        "freq": freq,
+                        "mod": mod,
+                        "time": pkt_time,
+                        "date": time.strftime("%d.%m", time.localtime(now)),
+                        "ts": int(now),
+                        "rssi": pkt_rssi,
+                        "snr": pkt_snr,
+                        "ferr": pkt_ferr,
+                        "note": pkt_note,
+                    }
+                    save_json(TINYGS_STATE_FILE, tinygs_state)
+                    has_crc = "crc" in pkt_note.lower()
+                    tinygs_packets.append({
+                        "time": int(now),
+                        "sat": sat,
+                        "freq": freq,
+                        "mod": mod,
+                        "rssi": _f(21),
+                        "snr": _f(22),
+                        "ferr": pkt_ferr,
+                        "crc_ok": not has_crc,
+                    })
+                    tinygs_packets[:] = tinygs_packets[-1000:]
+                    save_json(TINYGS_PACKETS_FILE, tinygs_packets)
+                    crc_tag = " (CRC error)" if has_crc else ""
+                    new_pkt_level = "warn" if has_crc else "ok"
+                    new_pkt_silent = has_crc
+                    new_pkt_msg = (
+                        f"🛰️ TinyGS: пакет від {sat} ({freq} МГц · RSSI {pkt_rssi} · SNR {pkt_snr}){crc_tag}"
+                    )
+                    if mod.lower() == "lora":
+                        mod_desc = f"{mod} SF{p1} · CR{p2} · BW {bw} кГц"
+                    else:
+                        mod_desc = f"{mod} · BW {bw} кГц"
+                    st_line = "⚠️ CRC error" if has_crc else "✅ CRC OK"
+                    noise_line = f"{noise_dbm:.1f} dBm" if isinstance(noise_dbm, (int, float)) else "—"
+                    p_day_n = tinygs_state["packets_today"]
+                    p_tot_n = tinygs_state["packets_total"]
+                    new_pkt_tg = (
+                        f"🛰️ TinyGS · Пакет #{p_day_n} за добу (всього {p_tot_n})\n"
+                        f"Супутник: {sat}\n"
+                        f"Частота: {freq} МГц ({mod_desc})\n"
+                        f"Сигнал: RSSI {pkt_rssi} dBm · SNR {pkt_snr} дБ\n"
+                        f"Δf: {pkt_ferr} Гц · Шум ефіру: {noise_line}\n"
+                        f"Статус: {st_line}"
+                    )
+                    if TINYGS_STATION_URL:
+                        new_pkt_tg += f"\n🔗 {TINYGS_STATION_URL}"
+
+            data_out = {
+                "online": True,
+                "station": station,
+                "fw": fw,
+                "mqtt": mqtt_st,
+                "wifi_rssi": wifi_rssi,
+                "radio": radio_st,
+                "noise": noise_dbm,
+                "mod": mod,
+                "freq": freq,
+                "offset": offset,
+                "p1": p1,
+                "p2": p2,
+                "bw": bw,
+                "sat": sat,
+                "lat_lon": lat_lon,
+                "az_el": az_el,
+                "el_deg": el_deg,
+                "doppler": doppler,
+                "packets_total": int(tinygs_state.get("packets_total") or 0),
+                "packets_today": int(tinygs_state.get("packets_today") or 0),
+                "last_pkt": dict(tinygs_state["last_pkt"]) if isinstance(tinygs_state.get("last_pkt"), dict) else None,
+            }
+            _tinygs_cache["time"] = now
+            _tinygs_cache["data"] = data_out
+            _tinygs_cache["fails"] = 0
+
+        tgs_bot = TINYGS_TG_BOT_TOKEN or None
+        if _alert_state.get("tinygs_offline"):
+            _alert_state["tinygs_offline"] = False
+            log_event(
+                f"✅ Станція TinyGS ({station}) знову на зв'язку",
+                level="ok", tg=bool(TINYGS_TG_BOT_TOKEN and TINYGS_TG_NOTIFY), tg_token=tgs_bot
+            )
+        if new_pkt_msg:
+            log_event(
+                new_pkt_msg,
+                level=new_pkt_level,
+                tg=TINYGS_TG_NOTIFY,
+                tg_text=new_pkt_tg,
+                tg_token=tgs_bot,
+                tg_silent=new_pkt_silent,
+            )
+        return dict(data_out)
+    except Exception:
+        with _tinygs_lock:
+            _tinygs_cache["fails"] = _tinygs_cache.get("fails", 0) + 1
+            fails = _tinygs_cache["fails"]
+            data_out = {
+                "online": False,
+                "packets_total": int(tinygs_state.get("packets_total") or 0),
+                "packets_today": int(tinygs_state.get("packets_today") or 0),
+                "last_pkt": dict(tinygs_state["last_pkt"]) if isinstance(tinygs_state.get("last_pkt"), dict) else None,
+            }
+            _tinygs_cache["time"] = now
+            _tinygs_cache["data"] = data_out
+        if fails >= 3 and not _alert_state.get("tinygs_offline"):
+            _alert_state["tinygs_offline"] = True
+            log_event(
+                f"⚠️ Станція TinyGS ({TINYGS_HOST}) не відповідає",
+                level="warn", tg=bool(TINYGS_TG_BOT_TOKEN and TINYGS_TG_NOTIFY),
+                tg_token=(TINYGS_TG_BOT_TOKEN or None)
+            )
+        return dict(data_out)
 
 for filename, target in [
     (HISTORY_FILE, history),
@@ -899,6 +1121,7 @@ for filename, target in [
     (SYS_HISTORY_FILE, sys_history),
     (RAD_HISTORY_FILE, rad_history),
     (EVENTS_FILE, events),
+    (TINYGS_PACKETS_FILE, tinygs_packets),
 ]:
     try:
         with open(filename, "r") as f:
@@ -908,24 +1131,52 @@ for filename, target in [
     except (OSError, ValueError):
         pass
 
+if not tinygs_packets and events:
+    _tgs_re = re.compile(r"TinyGS: пакет від (.+?) \(([\d.]+) МГц · RSSI (-?[\d.]+) · SNR (-?[\d.]+)\)(.*)")
+    for _ev in events:
+        _ts = _ev.get("ts")
+        if not isinstance(_ts, (int, float)):
+            continue
+        _m = _tgs_re.search(_ev.get("text", ""))
+        if _m:
+            tinygs_packets.append({
+                "time": int(_ts),
+                "sat": _m.group(1),
+                "freq": _m.group(2),
+                "mod": "LoRa",
+                "rssi": float(_m.group(3)),
+                "snr": float(_m.group(4)),
+                "ferr": None,
+                "crc_ok": "crc" not in _m.group(5).lower(),
+            })
+    if tinygs_packets:
+        tinygs_packets.sort(key=lambda p: p.get("time", 0))
+        tinygs_packets[:] = tinygs_packets[-1000:]
+        save_json(TINYGS_PACKETS_FILE, tinygs_packets)
+
 if weather_history:
     last_seen = weather_history[-1].get("time", 0) or 0
 if rad_history and not radiation.get("ts"):
     radiation["ts"] = rad_history[-1].get("time", 0) or 0
 
 
-def send_telegram(text):
+def send_telegram(text, token=None, chat_id=None, silent=False):
     """Асинхронне надсилання сповіщення в Telegram (не блокує Flask/MQTT)."""
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+    tok = (token or TG_BOT_TOKEN or "").strip()
+    cid = (chat_id or TG_CHAT_ID or "").strip()
+    if not tok or not cid:
         return
     def _send():
         try:
-            url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-            data = urllib.parse.urlencode({
-                "chat_id": TG_CHAT_ID,
+            url = f"https://api.telegram.org/bot{tok}/sendMessage"
+            payload = {
+                "chat_id": cid,
                 "text": text,
                 "disable_web_page_preview": "true",
-            }).encode("utf-8")
+            }
+            if silent:
+                payload["disable_notification"] = "true"
+            data = urllib.parse.urlencode(payload).encode("utf-8")
             req = urllib.request.Request(url, data=data, method="POST")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 resp.read()
@@ -934,7 +1185,7 @@ def send_telegram(text):
     threading.Thread(target=_send, daemon=True).start()
 
 
-def log_event(text, level="info", tg=False, tg_text=None):
+def log_event(text, level="info", tg=False, tg_text=None, tg_token=None, tg_silent=False):
     """Запис події в журнал (до 40 подій у events.json) та опціонально в Telegram."""
     entry = {
         "ts": int(time.time()),
@@ -948,7 +1199,7 @@ def log_event(text, level="info", tg=False, tg_text=None):
         snapshot = list(events)
     save_json(EVENTS_FILE, snapshot)
     if tg:
-        send_telegram(tg_text or f"📡 Mesh Monitor\n{text}")
+        send_telegram(tg_text or f"📡 Mesh Monitor\n{text}", token=tg_token, silent=tg_silent)
 
 
 def sensor_silence_info():
@@ -961,6 +1212,74 @@ def sensor_silence_info():
     rad_off = bool(rad_ts > 0 and (now - rad_ts) >= RAD_OFFLINE_SEC)
     w_off = bool(w_ts > 0 and (now - w_ts) >= WEATHER_OFFLINE_SEC)
     return rad_age, rad_off, w_age, w_off
+
+
+def check_tinygs_daily_summary():
+    """Щоденне зведення TinyGS о 20:00 (TINYGS_SUMMARY_HOUR) в окремий Telegram-бот."""
+    if not TINYGS_HOST or not TINYGS_TG_NOTIFY:
+        return
+    now = time.time()
+    lt = time.localtime(now)
+    if lt.tm_hour != TINYGS_SUMMARY_HOUR:
+        return
+    today_str = time.strftime("%Y-%m-%d", lt)
+    since_24 = now - 86400
+    with _tinygs_lock:
+        if tinygs_state.get("last_summary_date") == today_str:
+            return
+        tinygs_state["last_summary_date"] = today_str
+        save_json(TINYGS_STATE_FILE, tinygs_state)
+        pkts_24 = [p for p in tinygs_packets if isinstance(p.get("time"), (int, float)) and p["time"] >= since_24]
+        tot_all = int(tinygs_state.get("packets_total") or 0)
+
+    total_24 = len(pkts_24)
+    ok_24 = sum(1 for p in pkts_24 if p.get("crc_ok"))
+    crc_24 = total_24 - ok_24
+    noise_vals = [
+        r["tinygs_noise"] for r in list(sys_history)
+        if r.get("time", 0) >= since_24 and isinstance(r.get("tinygs_noise"), (int, float))
+    ]
+    tgs = get_tinygs(force=False)
+    st_txt = "Онлайн" if (tgs and tgs.get("online")) else "Офлайн"
+    if tgs and tgs.get("online") and isinstance(tgs.get("wifi_rssi"), (int, float)):
+        st_txt += f" (Wi-Fi {int(round(tgs['wifi_rssi']))} dBm)"
+
+    lines = [
+        f"📊 TinyGS · Підсумок за добу ({time.strftime('%d.%m', lt)} {lt.tm_hour:02d}:{lt.tm_min:02d})",
+        f"Станція: {st_txt}",
+        f"Пакети за 24 год: {total_24} (✅ CRC OK: {ok_24} · ⚠️ CRC err: {crc_24})",
+        f"Всього з моменту запуску: {tot_all}",
+    ]
+    with_snr = [p for p in pkts_24 if isinstance(p.get("snr"), (int, float))]
+    if with_snr:
+        best = max(with_snr, key=lambda p: p["snr"])
+        b_ok = "CRC OK" if best.get("crc_ok") else "CRC err"
+        lines.append(
+            f"Найкращий сигнал: {best.get('sat', '—')} (SNR {best['snr']:.2f} дБ · RSSI {best.get('rssi', '—')} dBm · {b_ok})"
+        )
+    if pkts_24:
+        counts = {}
+        for p in pkts_24:
+            s = p.get("sat") or "—"
+            counts[s] = counts.get(s, 0) + 1
+        top_sats = ", ".join(f"{k} ({v})" for k, v in sorted(counts.items(), key=lambda x: -x[1])[:6])
+        lines.append(f"Супутники: {top_sats}")
+    if noise_vals:
+        avg_n = sum(noise_vals) / len(noise_vals)
+        min_n = min(noise_vals)
+        lines.append(f"Шум ефіру 24 год: сер. {avg_n:.1f} dBm (найкращ. {min_n:.1f} dBm)")
+    if TINYGS_STATION_URL:
+        lines.append(f"🔗 {TINYGS_STATION_URL}")
+
+    summary_msg = "\n".join(lines)
+    log_event(
+        f"📊 TinyGS добовий підсумок: {total_24} пак. (CRC OK: {ok_24})",
+        level="info",
+        tg=True,
+        tg_text=summary_msg,
+        tg_token=(TINYGS_TG_BOT_TOKEN or None),
+        tg_silent=False,
+    )
 
 
 def check_alerts_and_events():
@@ -1038,6 +1357,10 @@ def check_alerts_and_events():
                 log_event(f"🔴 Сервіс {title} зупинився ({st})", level="err", tg=True)
             else:
                 log_event(f"✅ Сервіс {title} знову активний", level="ok", tg=True)
+
+    # 7. Станція TinyGS (перевірка нових пакетів у фоні раз на хвилину + звіт о 20:00)
+    get_tinygs(force=False)
+    check_tinygs_daily_summary()
 
 # Последний принятый по радио пакет (RSSI/SNR) храним отдельно и сохраняем на диск,
 # чтобы после перезапуска значения не пропадали.
@@ -1309,6 +1632,11 @@ p {
 
 .section {
     grid-column: 1 / -1;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
     margin-top: 10px;
     padding-bottom: 6px;
     color: #58d68d;
@@ -1316,6 +1644,17 @@ p {
     font-weight: 700;
     letter-spacing: .5px;
     border-bottom: 1px solid #20523f;
+}
+
+.sec-link {
+    font-size: 13px;
+    font-weight: 500;
+    color: #42d9ff;
+    text-decoration: none;
+}
+
+.sec-link:hover {
+    text-decoration: underline;
 }
 
 .sub {
@@ -1467,10 +1806,11 @@ select {
         <h1>📡 Mesh Monitor</h1>
         <span class="hero-tag">Автономна моніторингова станція</span>
     </div>
-    <p class="hero-desc">Автономна система моніторингу радіаційного фону (СБМ-20), мікроклімату (Heltec V4), вузлів Meshtastic, мереж Reticulum та Yggdrasil і стану Raspberry Pi.</p>
+    <p class="hero-desc">Автономна система моніторингу радіаційного фону (СБМ-20), мікроклімату (Heltec V4), супутників TinyGS (433 МГц), вузлів Meshtastic, мереж Reticulum та Yggdrasil і стану Raspberry Pi.</p>
     <div class="hero-badges">
         <span class="pill"><svg viewBox="0 0 24 24" width="15" height="15" style="vertical-align:-2px;flex-shrink:0" aria-hidden="true"><path d="M12 6.8C10.5 3.6 7.4 2.6 5.5 4.2c1.2 2.2 3.6 3.2 6.5 2.6z" fill="#5bffad"/><path d="M12 6.8C13.5 3.6 16.6 2.6 18.5 4.2c-1.2 2.2-3.6 3.2-6.5 2.6z" fill="#5bffad"/><circle cx="9.2" cy="10.2" r="2.7" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="14.8" cy="10.2" r="2.7" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="7.4" cy="14.3" r="2.6" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="12" cy="13.8" r="2.8" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/><circle cx="16.6" cy="14.3" r="2.6" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="9.6" cy="18.2" r="2.5" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="14.4" cy="18.2" r="2.5" fill="#c51a4a" stroke="#0b131b" stroke-width="0.9"/><circle cx="12" cy="20.4" r="2.1" fill="#e01b5d" stroke="#0b131b" stroke-width="0.9"/></svg>Raspberry Pi 3A+</span>
         <span class="pill">🌦️ Heltec V4</span>
+        <span class="pill">🛰️ TinyGS 433 МГц</span>
         <span class="pill">☢️ ESP32 + СБМ-20</span>
         <span class="pill">🔐 RNS &amp; Yggdrasil</span>
         <span class="pill pill-live" id="statusPill"><span class="dot"></span><span id="status">завантаження…</span></span>
@@ -1497,9 +1837,9 @@ select {
                 <option value="line">📈 Тільки плавна лінія</option>
             </select>
         </div>
-        <div class="sub">✨ Авто: температура, вологість, IAQ і радіація за добу — коридор мін–макс; тиск — свічки; радіація за 3 год, CPU і мережа — лінія.
+        <div class="sub">✨ Авто: температура, вологість, IAQ і радіація за добу — коридор мін–макс; тиск — свічки; радіація за 3 год, CPU, мережа і TinyGS — лінії та точки.
 🌫️ Коридор — напівпрозора смуга показує, в яких межах коливалось значення, а лінія — середнє.
-🟩🟨🟥 Кольорові зони на фоні (радіація, IAQ, CPU, вологість) — норма / підвищено / небезпечно.</div>
+🟩🟨🟥 Кольорові зони на фоні (радіація, IAQ, CPU, вологість, TinyGS) — норма / підвищено / небезпечно.</div>
         <div class="dl-row" style="margin-top:10px;">
             <a id="csvRadBtn" class="dl-btn secondary" style="padding:7px 12px;font-size:13px;" href="/api/export.csv?type=radiation&period=86400">⬇️ CSV: Радіація</a>
             <a id="csvWeatherBtn" class="dl-btn secondary" style="padding:7px 12px;font-size:13px;" href="/api/export.csv?type=weather&period=86400">⬇️ CSV: Погода</a>
@@ -1548,6 +1888,16 @@ select {
         <canvas id="netChart"></canvas>
     </div>
 
+    <div class="card" id="tinygsPktCard">
+        <div class="label">🛰️ TinyGS · Сигнал супутників (SNR, дБ)</div>
+        <canvas id="tinygsPktChart"></canvas>
+    </div>
+
+    <div class="card" id="tinygsNoiseCard">
+        <div class="label">📡 TinyGS · Шум ефіру 433 МГц (Noise Floor, dBm)</div>
+        <canvas id="tinygsNoiseChart"></canvas>
+    </div>
+
     <div class="section">📋 Журнал подій</div>
 
     <div class="card wide">
@@ -1584,6 +1934,7 @@ let chartMode = 'auto';
 let lastRequest = 0;
 
 function modeFor(def) {
+    if (def.dots) return 'line';
     return chartMode === 'auto' ? (def.auto || 'line') : chartMode;
 }
 
@@ -1797,7 +2148,22 @@ const chartDefs = [
         { key: 'cpu_temp', label: 'CPU °C', color: '#ff6b6b' }] },
     { id: 'netChart', group: 'system', auto: 'line', datasets: [
         { key: 'rx', label: 'Вхід КБ/с', color: '#5bffad', scale: 1 / 1024 },
-        { key: 'tx', label: 'Вихід КБ/с', color: '#42d9ff', scale: 1 / 1024 }] }
+        { key: 'tx', label: 'Вихід КБ/с', color: '#42d9ff', scale: 1 / 1024 }] },
+    { id: 'tinygsPktChart', group: 'tinygs_pkts', auto: 'line', dots: true,
+      zones: [
+        { from: -30, to: -15, color: Z_BAD, line: 'rgba(255,92,92,0.5)' },
+        { from: -15, to: -10, color: Z_WARN, line: 'rgba(241,196,15,0.5)' },
+        { from: -10, to: null, color: Z_OK }],
+      datasets: [
+        { key: 'snr_ok', label: 'CRC OK (дБ)', color: '#5bffad', digits: 2 },
+        { key: 'snr_crc', label: 'CRC error (дБ)', color: '#f1c40f', digits: 2 }] },
+    { id: 'tinygsNoiseChart', group: 'system', auto: 'line',
+      zones: [
+        { from: -150, to: -110, color: Z_OK, line: 'rgba(91,255,173,0.45)' },
+        { from: -110, to: -95, color: Z_WARN, line: 'rgba(241,196,15,0.5)' },
+        { from: -95, to: null, color: Z_BAD }],
+      datasets: [
+        { key: 'tinygs_noise', label: 'Шум ефіру 433 МГц (dBm)', color: '#a29bfe', digits: 1 }] }
 ];
 
 function esc(value) {
@@ -1824,18 +2190,25 @@ function renderCards() {
     let cur = null;
     data.cards.forEach(c => {
         if (c.section) {
-            cur = { section: c.section, items: [] };
+            cur = { section: c.section, link: c.link || null, linkText: c.link_text || null, items: [] };
             groups.push(cur);
         } else {
             if (!cur) {
-                cur = { section: null, items: [] };
+                cur = { section: null, link: null, linkText: null, items: [] };
                 groups.push(cur);
             }
             cur.items.push(c);
         }
     });
     document.getElementById('cards').innerHTML = groups.map(g => {
-        const hdr = g.section ? '<div class="section">' + esc(g.section) + '</div>' : '';
+        let hdr = '';
+        if (g.section) {
+            const lnk = g.link
+                ? '<a class="sec-link" href="' + esc(g.link) + '" target="_blank" rel="noopener">' +
+                  esc(g.linkText || 'Відкрити ↗') + '</a>'
+                : '';
+            hdr = '<div class="section"><span>' + esc(g.section) + '</span>' + lnk + '</div>';
+        }
         const n = g.items.length;
         const body = g.items.map((c, idx) => {
             const cls = (n % 2 === 1 && idx === n - 1) ? 'card wide' : 'card';
@@ -1922,6 +2295,7 @@ function createChart(def, labels) {
     const canvas = document.getElementById(def.id);
     const bounds = computeBounds(def, data[def.group]);
     const narrow = isNarrowScreen();
+    const isDots = !!def.dots;
     const chart = new Chart(canvas, {
         type: 'line',
         data: {
@@ -1930,15 +2304,19 @@ function createChart(def, labels) {
                 label: d.label,
                 data: seriesValues((data[def.group] || {})[d.key], d.scale, d.digits),
                 borderColor: d.color,
-                backgroundColor: d.color + '18',
-                borderWidth: i === 0 ? 2.2 : 1.8,
-                pointStyle: 'line',
-                fill: def.datasets.length === 1 && modeFor(def) === 'line' && !def.zones,
+                backgroundColor: isDots ? d.color : (d.color + '18'),
+                borderWidth: isDots ? 1.5 : (i === 0 ? 2.2 : 1.8),
+                showLine: !isDots,
+                pointStyle: isDots ? 'circle' : 'line',
+                pointBackgroundColor: d.color,
+                pointBorderColor: '#070b10',
+                pointBorderWidth: isDots ? 1.2 : 0,
+                fill: !isDots && def.datasets.length === 1 && modeFor(def) === 'line' && !def.zones,
                 tension: 0.35,
-                pointRadius: modeFor(def) === 'line' ? 1.5 : 0,
-                pointHoverRadius: 5,
+                pointRadius: isDots ? (i === 0 ? 5.5 : 4.5) : (modeFor(def) === 'line' ? 1.5 : 0),
+                pointHoverRadius: isDots ? 7.5 : 5,
                 pointHitRadius: 24,
-                spanGaps: true
+                spanGaps: !isDots
             }))
         },
         options: {
@@ -1977,6 +2355,15 @@ function createChart(def, labels) {
                             if (!items || !items.length) return '';
                             const idx = items[0].dataIndex;
                             const src = data[def.group];
+                            if (def.dots && src && src.meta && src.meta[idx]) {
+                                const m = src.meta[idx];
+                                const st = m.crc_ok ? '✅ CRC OK' : '⚠️ CRC error';
+                                const rssi = m.rssi != null ? m.rssi + ' dBm' : '—';
+                                return [
+                                    'Супутник: ' + (m.sat || '—') + (m.freq ? ' (' + m.freq + ' МГц)' : ''),
+                                    'RSSI: ' + rssi + ' · ' + st
+                                ];
+                            }
                             if (!src || modeFor(def) !== 'band' || !src.min || !src.max) return '';
                             const d0 = def.datasets[0];
                             const mn = (src.min[d0.key] || [])[idx];
@@ -1992,9 +2379,9 @@ function createChart(def, labels) {
                     labels: {
                         color: '#ffffff',
                         usePointStyle: true,
-                        pointStyle: 'line',
-                        pointStyleWidth: narrow ? 20 : 28,
-                        boxHeight: 2,
+                        pointStyle: isDots ? 'circle' : 'line',
+                        pointStyleWidth: isDots ? 12 : (narrow ? 20 : 28),
+                        boxHeight: isDots ? 8 : 2,
                         font: { size: narrow ? 11 : 12 }
                     }
                 },
@@ -2038,6 +2425,13 @@ function createChart(def, labels) {
 
 function updateCharts() {
     chartDefs.forEach(def => {
+        const canvas = document.getElementById(def.id);
+        const cardEl = canvas ? canvas.closest('.card') : null;
+        if (def.id.startsWith('tinygs') && !data.tinygs_enabled) {
+            if (cardEl) cardEl.style.display = 'none';
+            return;
+        }
+        if (cardEl) cardEl.style.display = '';
         const source = data[def.group] || { t: [] };
         const labels = (source.t || []).map(formatTime);
         const chart = charts[def.id];
@@ -2051,10 +2445,11 @@ function updateCharts() {
         chart.options.scales.y.suggestedMax = bounds.suggestedMax;
         applyResponsiveAxis(chart, def, bounds);
         chart.data.labels = labels;
+        const isDots = !!def.dots;
         def.datasets.forEach((d, i) => {
             chart.data.datasets[i].data = seriesValues(source[d.key], d.scale, d.digits);
-            chart.data.datasets[i].fill = def.datasets.length === 1 && modeFor(def) === 'line' && !def.zones;
-            chart.data.datasets[i].pointRadius = modeFor(def) === 'line' ? 1.5 : 0;
+            chart.data.datasets[i].fill = !isDots && def.datasets.length === 1 && modeFor(def) === 'line' && !def.zones;
+            chart.data.datasets[i].pointRadius = isDots ? (i === 0 ? 5.5 : 4.5) : (modeFor(def) === 'line' ? 1.5 : 0);
         });
         chart.update('none');
     });
@@ -2244,6 +2639,17 @@ def sampler(interval=5):
     next_point = time.time() + SYS_SAMPLE_SECONDS
     last_save = time.time()
 
+    tgs0 = get_tinygs(force=False)
+    if tgs0 and tgs0.get("online") and isinstance(tgs0.get("noise"), (int, float)):
+        if not sys_history or sys_history[-1].get("tinygs_noise") is None:
+            sys_history.append({
+                "time": int(time.time()),
+                "cpu_temp": sys_state.get("cpu_temp"),
+                "rx": None,
+                "tx": None,
+                "tinygs_noise": round(tgs0["noise"], 2),
+            })
+
     while True:
         now = time.time()
 
@@ -2291,11 +2697,18 @@ def sampler(interval=5):
         if now >= next_point:
             next_point = now + SYS_SAMPLE_SECONDS
             temp = sys_state["cpu_temp"]
+            tgs = get_tinygs(force=False)
+            tgs_noise = (
+                round(tgs["noise"], 2)
+                if (tgs and tgs.get("online") and isinstance(tgs.get("noise"), (int, float)))
+                else None
+            )
             sys_history.append({
                 "time": int(now),
                 "cpu_temp": round(temp, 1) if temp is not None else None,
                 "rx": round(acc["rx"] / acc["n"]) if acc["n"] else None,
-                "tx": round(acc["tx"] / acc["n"]) if acc["n"] else None
+                "tx": round(acc["tx"] / acc["n"]) if acc["n"] else None,
+                "tinygs_noise": tgs_noise,
             })
             sys_history[:] = sys_history[-SYS_HISTORY_MAX:]
             acc.update(rx=0.0, tx=0.0, n=0)
@@ -2636,7 +3049,8 @@ def radiation_cards(rows):
     if an and an["annual_msv"] is not None:
         ann = an["annual_msv"]
         ann_col = GREEN if ann < 2.5 else YELLOW if ann < 5.0 else RED
-        an_lines = []
+        ann_label = "Норма" if ann < 2.5 else "Підвищено" if ann < 5.0 else "Небезпечно"
+        an_lines = ["Природна норма: до 2.5 мЗв/рік (1 мЗв = 1000 мкЗв)"]
         avg_parts = []
         if an["avg24"] is not None:
             avg_parts.append(f"24 год: {an['avg24']:.3f}")
@@ -2648,7 +3062,7 @@ def radiation_cards(rows):
             an_lines.append(f"Пік 24 год: {an['peak_val']:.3f} о {an['peak_time']}")
         cards.append(card(
             "📈 Аналітика радіації",
-            f"~{ann:.2f} мЗв/рік",
+            f"~{ann:.2f} мЗв/рік · {ann_label}",
             sub="\n".join(an_lines),
             color=ann_col
         ))
@@ -2700,16 +3114,106 @@ def radiation_cards(rows):
     return cards
 
 
+def tinygs_cards():
+    """4 картки секції TinyGS (433 МГц): станція, супутник, модем, останній пакет."""
+    t = get_tinygs(force=False)
+    if not t:
+        return []
+
+    if t.get("online"):
+        radio_st = t.get("radio", "—")
+        mqtt_st = t.get("mqtt", "—")
+        st_ok = radio_st.upper() == "READY" and mqtt_st.upper() == "CONNECTED"
+        st_col = GREEN if st_ok else YELLOW
+        st_val = f"Онлайн · {radio_st}"
+        wifi = t.get("wifi_rssi")
+        w_pct = clamp_pct(2 * (wifi + 100)) if isinstance(wifi, (int, float)) else None
+        wifi_txt = f"Wi-Fi {int(round(wifi))} dBm" if isinstance(wifi, (int, float)) else "Wi-Fi —"
+        st_sub = (
+            f"{t.get('station', 'TinyGS')} · v{t.get('fw', '?')}\n"
+            f"MQTT: {mqtt_st} · {wifi_txt} · {TINYGS_HOST}"
+        )
+        c1 = card(
+            "🛰️ Станція TinyGS",
+            st_val,
+            sub=st_sub,
+            pct=w_pct,
+            color=st_col,
+            bar_color=quality_color(w_pct) if w_pct is not None else None
+        )
+
+        sat = t.get("sat") or "—"
+        el_deg = t.get("el_deg")
+        above = isinstance(el_deg, (int, float)) and el_deg > 0
+        sat_col = GREEN if above else None
+        az_el = t.get("az_el") or "—"
+        el_note = " (над горизонтом!)" if above else ""
+        sat_lines = [f"Азимут / кут: {az_el}{el_note}"]
+        if t.get("lat_lon"):
+            sat_lines.append(f"Позиція: {t['lat_lon']}")
+        dop = (t.get("doppler") or "").strip()
+        if dop and dop != "-":
+            sat_lines.append(f"Доплер: {dop}")
+        c2 = card("📡 Супутник у прийомі", sat, sub="\n".join(sat_lines), color=sat_col)
+
+        mod = t.get("mod") or "LoRa"
+        freq = t.get("freq") or "433"
+        p1, p2, bw = t.get("p1", "—"), t.get("p2", "—"), t.get("bw", "—")
+        if mod.lower() == "lora":
+            m_params = f"SF{p1} · CR{p2} · BW {bw} кГц"
+        else:
+            m_params = f"Bitrate {p1} · Dev {p2} · BW {bw} кГц"
+        noise = t.get("noise")
+        noise_txt = f"Шум ефіру: {noise:.2f} dBm" if isinstance(noise, (int, float)) else "Шум ефіру: —"
+        c3 = card("📻 Модем 433 МГц (SX1262)", f"{freq} МГц · {mod}", sub=f"{m_params}\n{noise_txt}")
+    else:
+        c1 = card("🛰️ Станція TinyGS", "Офлайн", sub=f"Немає відповіді від {TINYGS_HOST}", color=RED)
+        c2 = card("📡 Супутник у прийомі", "—", sub="Станція тимчасово недоступна")
+        c3 = card("📻 Модем 433 МГц (SX1262)", "—", sub="Очікування підключення")
+
+    lp = t.get("last_pkt")
+    p_tot = t.get("packets_total", 0)
+    p_day = t.get("packets_today", 0)
+    if isinstance(lp, dict):
+        p_sat = lp.get("sat") or "—"
+        p_time = f"{lp.get('date', '')} {lp.get('time', '')}".strip()
+        p_freq = lp.get("freq") or "433"
+        p_note = (lp.get("note") or "").strip()
+        has_crc = "crc" in p_note.lower()
+        p_col = YELLOW if has_crc else GREEN
+        p_lines = [
+            f"{p_freq} МГц · RSSI {lp.get('rssi', '—')} dBm · SNR {lp.get('snr', '—')} дБ",
+            f"Δf: {lp.get('ferr', '—')} · Сьогодні: {p_day} · Всього: {p_tot}",
+        ]
+        if p_note:
+            p_lines.append(p_note)
+        c4 = card("📦 Останній пакет TinyGS", f"{p_sat} · {p_time}", sub="\n".join(p_lines), color=p_col)
+    else:
+        c4 = card(
+            "📦 Останній пакет TinyGS",
+            "Очікування пакета…",
+            sub=f"Після перезапуску станції ще не прийнято\nСьогодні: {p_day} · Всього: {p_tot}"
+        )
+    return [c1, c2, c3, c4]
+
+
 def build_cards():
-    """Порядок на сторінці: Raspberry Pi -> нода Meshtastic -> погода -> радіація."""
+    """Порядок на сторінці: Raspberry Pi -> нода Meshtastic -> погода -> радіація -> TinyGS."""
     rows = list(weather_history)
     rad_rows = list(rad_history)
-    return (
+    res = (
         [{"section": "🖥️ Raspberry Pi"}] + pi_cards()
         + [{"section": "📻 Нода Meshtastic"}] + node_cards()
         + [{"section": "🌦️ Погода"}] + weather_cards(rows)
         + [{"section": "☢️ Радіація (СБМ-20)"}] + radiation_cards(rad_rows)
     )
+    if TINYGS_HOST:
+        sec = {"section": "🛰️ TinyGS · Супутники 433 МГц"}
+        if TINYGS_STATION_URL:
+            sec["link"] = TINYGS_STATION_URL
+            sec["link_text"] = "Станція на app.tinygs.com ↗"
+        res += [sec] + tinygs_cards()
+    return res
 
 
 PERIODS = (21600, 86400, 604800)
@@ -2732,6 +3236,8 @@ def build_payload(period):
     trend = pressure_trend(w_rows)
     with _events_lock:
         ev_list = list(reversed(events[-20:]))
+    with _tinygs_lock:
+        tgs_pts = [p for p in tinygs_packets if isinstance(p.get("time"), (int, float)) and p["time"] >= since]
     return {
         "cards": build_cards(),
         "events": ev_list,
@@ -2739,7 +3245,23 @@ def build_payload(period):
         "forecast": trend["forecast"] if trend else None,
         "rad3h": bucketize(rad_list, now - 3 * 3600, ("usvh", "avg3h", "cpm"), max_points=180, digits=3),
         "rad24h": bucketize(rad_list, now - 86400, ("usvh", "avg3h", "cpm"), max_points=400, digits=3),
-        "system": bucketize(list(sys_history), since, ("cpu_temp", "rx", "tx")),
+        "system": bucketize(list(sys_history), since, ("cpu_temp", "rx", "tx", "tinygs_noise")),
+        "tinygs_enabled": bool(TINYGS_HOST),
+        "tinygs_pkts": {
+            "t": [p["time"] for p in tgs_pts],
+            "snr_ok": [p.get("snr") if p.get("crc_ok") else None for p in tgs_pts],
+            "snr_crc": [p.get("snr") if not p.get("crc_ok") else None for p in tgs_pts],
+            "meta": [
+                {
+                    "sat": p.get("sat", "—"),
+                    "freq": p.get("freq", ""),
+                    "rssi": p.get("rssi"),
+                    "snr": p.get("snr"),
+                    "crc_ok": bool(p.get("crc_ok")),
+                }
+                for p in tgs_pts
+            ],
+        },
         "period": period,
         "server_time": time.strftime("%H:%M:%S")
     }
