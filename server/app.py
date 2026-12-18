@@ -847,6 +847,7 @@ TINYGS_TG_BOT_TOKEN = os.environ.get("TINYGS_TG_BOT_TOKEN", "").strip()
 TINYGS_SUMMARY_HOUR = int(os.environ.get("TINYGS_SUMMARY_HOUR", "20") or 20)
 TINYGS_STATE_FILE = "/home/example/mesh-monitor/tinygs_state.json"
 TINYGS_PACKETS_FILE = "/home/example/mesh-monitor/tinygs_packets.json"
+TINYGS_DAILY_FILE = "/home/example/mesh-monitor/tinygs_daily.json"
 telemetry = {
     "temperature": "Нет данных",
     "humidity": "Нет данных",
@@ -907,6 +908,7 @@ _alert_state = {
 
 tinygs_state = {"packets_total": 0, "packets_today": 0, "today": "", "last_sig": "", "last_pkt": None}
 tinygs_packets = []
+tinygs_daily = {}
 try:
     with open(TINYGS_STATE_FILE, "r") as f:
         saved_tgs = json.load(f)
@@ -917,6 +919,34 @@ except (OSError, ValueError):
 
 _tinygs_lock = threading.Lock()
 _tinygs_cache = {"time": 0.0, "data": None, "fails": 0}
+
+
+def _record_tinygs_daily(pkt):
+    """Оновлює денний агрегат tinygs_daily (викликається під _tinygs_lock)."""
+    ts = pkt.get("time")
+    if not isinstance(ts, (int, float)):
+        return
+    day_key = time.strftime("%Y-%m-%d", time.localtime(ts))
+    rec = tinygs_daily.setdefault(day_key, {"total": 0, "ok": 0, "crc": 0, "sats": {}, "best": None})
+    rec["total"] = int(rec.get("total") or 0) + 1
+    if pkt.get("crc_ok"):
+        rec["ok"] = int(rec.get("ok") or 0) + 1
+    else:
+        rec["crc"] = int(rec.get("crc") or 0) + 1
+    sat = pkt.get("sat") or "—"
+    sats = rec.setdefault("sats", {})
+    sats[sat] = int(sats.get(sat) or 0) + 1
+    snr = pkt.get("snr")
+    if isinstance(snr, (int, float)):
+        best = rec.get("best")
+        if not isinstance(best, dict) or not isinstance(best.get("snr"), (int, float)) or snr > best["snr"]:
+            rec["best"] = {
+                "sat": sat,
+                "snr": snr,
+                "rssi": pkt.get("rssi"),
+                "freq": pkt.get("freq"),
+                "crc_ok": bool(pkt.get("crc_ok")),
+            }
 
 
 def _strip_tags(text):
@@ -1013,7 +1043,7 @@ def get_tinygs(force=False):
                     }
                     save_json(TINYGS_STATE_FILE, tinygs_state)
                     has_crc = "crc" in pkt_note.lower()
-                    tinygs_packets.append({
+                    pkt_rec = {
                         "time": int(now),
                         "sat": sat,
                         "freq": freq,
@@ -1022,9 +1052,12 @@ def get_tinygs(force=False):
                         "snr": _f(22),
                         "ferr": pkt_ferr,
                         "crc_ok": not has_crc,
-                    })
-                    tinygs_packets[:] = tinygs_packets[-1000:]
+                    }
+                    tinygs_packets.append(pkt_rec)
+                    tinygs_packets[:] = tinygs_packets[-2500:]
                     save_json(TINYGS_PACKETS_FILE, tinygs_packets)
+                    _record_tinygs_daily(pkt_rec)
+                    save_json(TINYGS_DAILY_FILE, tinygs_daily)
                     crc_tag = " (CRC error)" if has_crc else ""
                     new_pkt_level = "warn" if has_crc else "ok"
                     new_pkt_silent = has_crc
@@ -1151,8 +1184,22 @@ if not tinygs_packets and events:
             })
     if tinygs_packets:
         tinygs_packets.sort(key=lambda p: p.get("time", 0))
-        tinygs_packets[:] = tinygs_packets[-1000:]
+        tinygs_packets[:] = tinygs_packets[-2500:]
         save_json(TINYGS_PACKETS_FILE, tinygs_packets)
+
+try:
+    with open(TINYGS_DAILY_FILE, "r") as f:
+        _saved_daily = json.load(f)
+    if isinstance(_saved_daily, dict):
+        tinygs_daily.update(_saved_daily)
+except (OSError, ValueError):
+    pass
+
+if not tinygs_daily and tinygs_packets:
+    for _p in tinygs_packets:
+        _record_tinygs_daily(_p)
+    if tinygs_daily:
+        save_json(TINYGS_DAILY_FILE, tinygs_daily)
 
 if weather_history:
     last_seen = weather_history[-1].get("time", 0) or 0
@@ -1214,72 +1261,197 @@ def sensor_silence_info():
     return rad_age, rad_off, w_age, w_off
 
 
-def check_tinygs_daily_summary():
-    """Щоденне зведення TinyGS о 20:00 (TINYGS_SUMMARY_HOUR) в окремий Telegram-бот."""
-    if not TINYGS_HOST or not TINYGS_TG_NOTIFY:
-        return
-    now = time.time()
-    lt = time.localtime(now)
-    if lt.tm_hour != TINYGS_SUMMARY_HOUR:
-        return
-    today_str = time.strftime("%Y-%m-%d", lt)
-    since_24 = now - 86400
+_UA_MONTHS = (
+    "", "січень", "лютий", "березень", "квітень", "травень", "червень",
+    "липень", "серпень", "вересень", "жовтень", "листопад", "грудень",
+)
+
+
+def _format_ok_line(label, total, ok, crc):
+    if total > 0:
+        pct = (ok / total) * 100.0
+        return f"{label}: {total} (✅ CRC OK: {ok} — {pct:.1f}% · ⚠️ CRC err: {crc})"
+    return f"{label}: 0 (успішних: —)"
+
+
+def _aggregate_tinygs_daily(prefixes):
+    """Повертає (total, ok, crc, active_days, sats_dict, best_pkt) з tinygs_daily для заданих префіксів дат."""
+    total = ok = crc = active_days = 0
+    sats = {}
+    best = None
     with _tinygs_lock:
-        if tinygs_state.get("last_summary_date") == today_str:
-            return
-        tinygs_state["last_summary_date"] = today_str
-        save_json(TINYGS_STATE_FILE, tinygs_state)
-        pkts_24 = [p for p in tinygs_packets if isinstance(p.get("time"), (int, float)) and p["time"] >= since_24]
-        tot_all = int(tinygs_state.get("packets_total") or 0)
+        items = [
+            (k, v) for k, v in tinygs_daily.items()
+            if isinstance(v, dict) and any(k.startswith(pref) for pref in prefixes)
+        ]
+    for _, d in items:
+        dt = int(d.get("total") or 0)
+        if dt > 0:
+            active_days += 1
+        total += dt
+        ok += int(d.get("ok") or 0)
+        crc += int(d.get("crc") or 0)
+        for s, cnt in (d.get("sats") or {}).items():
+            sats[s] = sats.get(s, 0) + int(cnt or 0)
+        db = d.get("best")
+        if isinstance(db, dict) and isinstance(db.get("snr"), (int, float)):
+            if not best or db["snr"] > best["snr"]:
+                best = dict(db)
+    return total, ok, crc, active_days, sats, best
 
-    total_24 = len(pkts_24)
-    ok_24 = sum(1 for p in pkts_24 if p.get("crc_ok"))
-    crc_24 = total_24 - ok_24
-    noise_vals = [
-        r["tinygs_noise"] for r in list(sys_history)
-        if r.get("time", 0) >= since_24 and isinstance(r.get("tinygs_noise"), (int, float))
-    ]
-    tgs = get_tinygs(force=False)
-    st_txt = "Онлайн" if (tgs and tgs.get("online")) else "Офлайн"
-    if tgs and tgs.get("online") and isinstance(tgs.get("wifi_rssi"), (int, float)):
-        st_txt += f" (Wi-Fi {int(round(tgs['wifi_rssi']))} dBm)"
 
+def _build_period_report(title, total, ok, crc, active_days, sats, best):
     lines = [
-        f"📊 TinyGS · Підсумок за добу ({time.strftime('%d.%m', lt)} {lt.tm_hour:02d}:{lt.tm_min:02d})",
-        f"Станція: {st_txt}",
-        f"Пакети за 24 год: {total_24} (✅ CRC OK: {ok_24} · ⚠️ CRC err: {crc_24})",
-        f"Всього з моменту запуску: {tot_all}",
+        f"🛰️ {title}",
+        _format_ok_line("Пакети", total, ok, crc),
+        f"Активних днів із прийомом: {active_days}",
     ]
-    with_snr = [p for p in pkts_24 if isinstance(p.get("snr"), (int, float))]
-    if with_snr:
-        best = max(with_snr, key=lambda p: p["snr"])
+    if best:
         b_ok = "CRC OK" if best.get("crc_ok") else "CRC err"
         lines.append(
             f"Найкращий сигнал: {best.get('sat', '—')} (SNR {best['snr']:.2f} дБ · RSSI {best.get('rssi', '—')} dBm · {b_ok})"
         )
-    if pkts_24:
-        counts = {}
-        for p in pkts_24:
-            s = p.get("sat") or "—"
-            counts[s] = counts.get(s, 0) + 1
-        top_sats = ", ".join(f"{k} ({v})" for k, v in sorted(counts.items(), key=lambda x: -x[1])[:6])
-        lines.append(f"Супутники: {top_sats}")
-    if noise_vals:
-        avg_n = sum(noise_vals) / len(noise_vals)
-        min_n = min(noise_vals)
-        lines.append(f"Шум ефіру 24 год: сер. {avg_n:.1f} dBm (найкращ. {min_n:.1f} dBm)")
+    if sats:
+        top_sats = ", ".join(f"{k} ({v})" for k, v in sorted(sats.items(), key=lambda x: -x[1])[:8])
+        lines.append(f"Топ супутників: {top_sats}")
     if TINYGS_STATION_URL:
         lines.append(f"🔗 {TINYGS_STATION_URL}")
+    return "\n".join(lines)
 
-    summary_msg = "\n".join(lines)
-    log_event(
-        f"📊 TinyGS добовий підсумок: {total_24} пак. (CRC OK: {ok_24})",
-        level="info",
-        tg=True,
-        tg_text=summary_msg,
-        tg_token=(TINYGS_TG_BOT_TOKEN or None),
-        tg_silent=False,
-    )
+
+def check_tinygs_summaries():
+    """Регулярні звіти TinyGS: добовий (20:00), місячний (1-ше о 05:00), річний (1 січня о 05:30) і квартальний (о 06:00)."""
+    if not TINYGS_HOST or not TINYGS_TG_NOTIFY:
+        return
+    now = time.time()
+    lt = time.localtime(now)
+    tgs_bot = TINYGS_TG_BOT_TOKEN or None
+
+    # 1. Добовий звіт (щодня о TINYGS_SUMMARY_HOUR, за замовчуванням 20:00)
+    if lt.tm_hour == TINYGS_SUMMARY_HOUR:
+        today_str = time.strftime("%Y-%m-%d", lt)
+        since_24 = now - 86400
+        send_daily = False
+        with _tinygs_lock:
+            if tinygs_state.get("last_summary_date") != today_str:
+                tinygs_state["last_summary_date"] = today_str
+                save_json(TINYGS_STATE_FILE, tinygs_state)
+                pkts_24 = [p for p in tinygs_packets if isinstance(p.get("time"), (int, float)) and p["time"] >= since_24]
+                tot_all = int(tinygs_state.get("packets_total") or 0)
+                send_daily = True
+
+        if send_daily:
+            total_24 = len(pkts_24)
+            ok_24 = sum(1 for p in pkts_24 if p.get("crc_ok"))
+            crc_24 = total_24 - ok_24
+            noise_vals = [
+                r["tinygs_noise"] for r in list(sys_history)
+                if r.get("time", 0) >= since_24 and isinstance(r.get("tinygs_noise"), (int, float))
+            ]
+            tgs = get_tinygs(force=False)
+            st_txt = "Онлайн" if (tgs and tgs.get("online")) else "Офлайн"
+            if tgs and tgs.get("online") and isinstance(tgs.get("wifi_rssi"), (int, float)):
+                st_txt += f" (Wi-Fi {int(round(tgs['wifi_rssi']))} dBm)"
+
+            lines = [
+                f"🛰️ TinyGS · Добовий звіт ({time.strftime('%d.%m', lt)} {lt.tm_hour:02d}:{lt.tm_min:02d})",
+                f"Станція: {st_txt}",
+                _format_ok_line("Пакети за 24 год", total_24, ok_24, crc_24),
+                f"Всього з моменту запуску: {tot_all}",
+            ]
+            with_snr = [p for p in pkts_24 if isinstance(p.get("snr"), (int, float))]
+            if with_snr:
+                best = max(with_snr, key=lambda p: p["snr"])
+                b_ok = "CRC OK" if best.get("crc_ok") else "CRC err"
+                lines.append(
+                    f"Найкращий сигнал: {best.get('sat', '—')} (SNR {best['snr']:.2f} дБ · RSSI {best.get('rssi', '—')} dBm · {b_ok})"
+                )
+            if pkts_24:
+                counts = {}
+                for p in pkts_24:
+                    s = p.get("sat") or "—"
+                    counts[s] = counts.get(s, 0) + 1
+                top_sats = ", ".join(f"{k} ({v})" for k, v in sorted(counts.items(), key=lambda x: -x[1])[:6])
+                lines.append(f"Супутники: {top_sats}")
+            if noise_vals:
+                avg_n = sum(noise_vals) / len(noise_vals)
+                min_n = min(noise_vals)
+                lines.append(f"Шум ефіру 24 год: сер. {avg_n:.1f} dBm (найкращ. {min_n:.1f} dBm)")
+            if TINYGS_STATION_URL:
+                lines.append(f"🔗 {TINYGS_STATION_URL}")
+
+            ok_pct = (ok_24 / total_24 * 100.0) if total_24 else 0.0
+            log_event(
+                f"🛰️ TinyGS добовий звіт: {total_24} пак. (CRC OK: {ok_24} / {ok_pct:.0f}%)",
+                level="info", tg=True, tg_text="\n".join(lines), tg_token=tgs_bot, tg_silent=False
+            )
+
+    # 2. Місячний звіт (1-ше число місяця о 05:00 — за минулий місяць)
+    if lt.tm_mday == 1 and lt.tm_hour == 5:
+        prev_y, prev_m = (lt.tm_year, lt.tm_mon - 1) if lt.tm_mon > 1 else (lt.tm_year - 1, 12)
+        m_key = f"{prev_y:04d}-{prev_m:02d}"
+        send_m = False
+        with _tinygs_lock:
+            if tinygs_state.get("last_month_summary") != m_key:
+                tinygs_state["last_month_summary"] = m_key
+                save_json(TINYGS_STATE_FILE, tinygs_state)
+                send_m = True
+        if send_m:
+            tot, ok, crc, days, sats, best = _aggregate_tinygs_daily([f"{m_key}-"])
+            title = f"TinyGS · Місячний звіт ({_UA_MONTHS[prev_m]} {prev_y})"
+            msg = _build_period_report(title, tot, ok, crc, days, sats, best)
+            pct_str = f"{(ok / tot * 100):.1f}%" if tot else "—"
+            log_event(
+                f"🛰️ {title}: {tot} пак. (CRC OK: {pct_str})",
+                level="info", tg=True, tg_text=msg, tg_token=tgs_bot, tg_silent=False
+            )
+
+    # 3. Квартальний звіт (1 січня, 1 квітня, 1 липня, 1 жовтня о 06:00 — за минулий квартал)
+    if lt.tm_mday == 1 and lt.tm_mon in (1, 4, 7, 10) and lt.tm_hour == 6:
+        q_map = {
+            1: (lt.tm_year - 1, 4, (10, 11, 12), "жовтень–грудень"),
+            4: (lt.tm_year, 1, (1, 2, 3), "січень–березень"),
+            7: (lt.tm_year, 2, (4, 5, 6), "квітень–червень"),
+            10: (lt.tm_year, 3, (7, 8, 9), "липень–вересень"),
+        }
+        q_y, q_num, q_mons, q_span = q_map[lt.tm_mon]
+        q_key = f"{q_y:04d}-Q{q_num}"
+        send_q = False
+        with _tinygs_lock:
+            if tinygs_state.get("last_quarter_summary") != q_key:
+                tinygs_state["last_quarter_summary"] = q_key
+                save_json(TINYGS_STATE_FILE, tinygs_state)
+                send_q = True
+        if send_q:
+            prefs = [f"{q_y:04d}-{m:02d}-" for m in q_mons]
+            tot, ok, crc, days, sats, best = _aggregate_tinygs_daily(prefs)
+            title = f"TinyGS · Квартальний звіт (Q{q_num} {q_y} · {q_span})"
+            msg = _build_period_report(title, tot, ok, crc, days, sats, best)
+            pct_str = f"{(ok / tot * 100):.1f}%" if tot else "—"
+            log_event(
+                f"🛰️ {title}: {tot} пак. (CRC OK: {pct_str})",
+                level="info", tg=True, tg_text=msg, tg_token=tgs_bot, tg_silent=False
+            )
+
+    # 4. Річний звіт (1 січня о 05:30 — за минулий рік)
+    if lt.tm_mon == 1 and lt.tm_mday == 1 and lt.tm_hour == 5 and lt.tm_min >= 30:
+        prev_y = lt.tm_year - 1
+        y_key = f"{prev_y:04d}"
+        send_y = False
+        with _tinygs_lock:
+            if tinygs_state.get("last_year_summary") != y_key:
+                tinygs_state["last_year_summary"] = y_key
+                save_json(TINYGS_STATE_FILE, tinygs_state)
+                send_y = True
+        if send_y:
+            tot, ok, crc, days, sats, best = _aggregate_tinygs_daily([f"{y_key}-"])
+            title = f"TinyGS · Річний звіт ({prev_y})"
+            msg = _build_period_report(title, tot, ok, crc, days, sats, best)
+            pct_str = f"{(ok / tot * 100):.1f}%" if tot else "—"
+            log_event(
+                f"🛰️ {title}: {tot} пак. (CRC OK: {pct_str})",
+                level="info", tg=True, tg_text=msg, tg_token=tgs_bot, tg_silent=False
+            )
 
 
 def check_alerts_and_events():
@@ -1358,9 +1530,9 @@ def check_alerts_and_events():
             else:
                 log_event(f"✅ Сервіс {title} знову активний", level="ok", tg=True)
 
-    # 7. Станція TinyGS (перевірка нових пакетів у фоні раз на хвилину + звіт о 20:00)
+    # 7. Станція TinyGS (нові пакети + добовий, місячний, квартальний і річний звіти)
     get_tinygs(force=False)
-    check_tinygs_daily_summary()
+    check_tinygs_summaries()
 
 # Последний принятый по радио пакет (RSSI/SNR) храним отдельно и сохраняем на диск,
 # чтобы после перезапуска значения не пропадали.
